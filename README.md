@@ -37,6 +37,10 @@ After activation, `python` refers to the virtual environment's interpreter. If P
 
 The source is the [BTS Airline On-Time Performance dataset](https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FGJ) specified in the assignment. Preparation requires one extracted CSV for each of the 24 months in 2022 and 2023.
 
+It's easier to download from here: https://transtats.bts.gov/PREZIP/
+
+Search for On_Time_Reporting_Carrier_On_Time_Performance_1987_present_2022_ and On_Time_Reporting_Carrier_On_Time_Performance_1987_present_2023_
+
 The script searches recursively inside `dataset/2022/` and `dataset/2023/` for filenames ending in `_YEAR_MONTH.csv`. Extracted monthly subfolders can remain in place. Missing months and duplicate monthly files cause preparation to fail. Dates in retained records must match the month in the filename.
 
 Raw downloads, the virtual environment, and generated datasets are excluded from Git. A fresh clone requires the source CSV files to be downloaded separately.
