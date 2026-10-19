@@ -1,0 +1,21 @@
+# Downloaded source data and generated datasets
+/2022/
+/2023/
+/dataset/
+/data/
+*.parquet
+
+# Local Python environment and caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Local editor and operating system files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
