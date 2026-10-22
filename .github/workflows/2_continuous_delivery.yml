@@ -1,0 +1,134 @@
+
+name: 2 - Continuous Delivery
+run-name: "${{ github.workflow }}"
+
+permissions: write-all
+
+on:
+  workflow_run:
+    workflows: ["1 - Continuous Integration"]
+    types: [completed]
+
+  workflow_dispatch:
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+  MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+
+jobs:
+  train-model:
+    # Executar apenas se o estágio anterior concluiu com sucesso
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar versão do Python
+        uses: actions/setup-python@v5
+        with: { python-version: '3.13' }
+
+      - name: Instalar gestor de dependências uv
+        run: pip install uv
+
+      - name: Autenticar no GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Correção do SHA: Utilizar o head_sha do workflow que originou a execução para evitar desfasamento
+      - name: Descarregar imagem de treino
+        run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/training:${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Executar rotina de treino do modelo
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          MLFLOW_EXPERIMENT_NAME: ${{ env.MLFLOW_EXPERIMENT_NAME }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+          COMMIT_SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          docker run --rm \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_TRACKING_USERNAME \
+            -e MLFLOW_TRACKING_PASSWORD \
+            -e MLFLOW_MODEL_NAME \
+            -e MLFLOW_EXPERIMENT_NAME \
+            -e COMMIT_SHA \
+            ${{ env.REGISTRY }}/${{ github.repository }}/training:${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Descarregar imagem de serving correspondente
+        run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.event.workflow_run.head_sha || github.sha }}
+
+      - name: Iniciar contentor de serving em background
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          MODEL_ALIAS: ${{ github.event.workflow_run.head_sha || github.sha }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+        run: |
+          docker run -d \
+            --name serving-app \
+            -p 8080:8080 \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_TRACKING_USERNAME \
+            -e MLFLOW_TRACKING_PASSWORD \
+            -e MODEL_ALIAS \
+            -e MLFLOW_MODEL_NAME \
+            ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.event.workflow_run.head_sha || github.sha }}
+
+      # Substituição do sleep estático por um Health Check robusto via endpoint /health
+      - name: Health check (Aguardar disponibilidade da API)
+        run: |
+          echo "A validar a operacionalidade do serviço de inferência..."
+          for i in {1..30}; do
+            if curl -s http://localhost:8080/health; then
+              echo -e "\nServiço operacional com sucesso!"
+              exit 0
+            fi
+            echo "Tentativa $i: API ainda a iniciar, nova tentativa em 2 segundos..."
+            sleep 2
+          done
+          echo "Erro crítico: O contentor excedeu o tempo limite de arranque."
+          docker logs serving-app
+          exit 1
+
+      - name: Executar testes de Staging (E2E)
+        run: uv run pytest tests/test_e2e.py -v
+
+      - name: Registar logs do contentor em caso de falha nos testes
+        if: failure()
+        run: |
+          echo "=== Diagnóstico: Logs da aplicação Flask ==="
+          docker logs serving-app || true
+
+      - name: Autenticar no GHCR para tag e push de staging
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Etiquetar e publicar imagem com tag staging
+        run: |
+          docker tag ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.event.workflow_run.head_sha || github.sha }} \
+                     ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+
+      - name: Promover modelo para Staging no MLflow
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          MLFLOW_EXPERIMENT_NAME: ${{ env.MLFLOW_EXPERIMENT_NAME }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+          FROM_ALIAS: ${{ github.event.workflow_run.head_sha || github.sha }}
+          TO_ALIAS: staging
+        run: uv run python model-promotion/promote_model.py

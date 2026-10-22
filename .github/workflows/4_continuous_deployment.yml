@@ -1,0 +1,58 @@
+name: 4 - Continuous Deployment
+run-name: "${{ github.workflow }}"
+
+permissions: write-all
+
+on:
+  workflow_run:
+    workflows: ["3 - Continuous Staging"]
+    types: [completed]
+
+  workflow_dispatch:
+
+env:
+  REGISTRY: ${{ vars.REGISTRY }}
+  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
+  MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+
+jobs:
+  deploy-prod:
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout do repositório
+        uses: actions/checkout@v4
+
+      - name: Autenticar no GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Descarregar imagem de serving validada com tag production
+        run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
+
+      - name: Parar e remover contentor de produção anterior (se ativo)
+        run: |
+          docker stop serving-app || true
+          docker rm serving-app || true
+
+      - name: Executar nova versão em Produção
+        env:
+          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          # Garantir o uso do head_sha exato do workflow para sincronização correta do alias do modelo
+          MODEL_ALIAS: ${{ github.event.workflow_run.head_sha || github.sha }}
+          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+        run: |
+          docker run -d --name serving-app -p 9000:8080 \
+            -e MLFLOW_TRACKING_URI \
+            -e MLFLOW_TRACKING_USERNAME \
+            -e MLFLOW_TRACKING_PASSWORD \
+            -e MODEL_ALIAS \
+            -e MLFLOW_MODEL_NAME \
+          ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
