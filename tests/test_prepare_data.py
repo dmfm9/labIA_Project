@@ -10,10 +10,14 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import prepare_data
+from data.schema import LEGACY_ARROW_SCHEMA, METADATA_COLUMNS, PREDEPARTURE_COLUMNS
 from prepare_data import (
     ARROW_SCHEMA, CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN,
     assign_splits, clean_chunk, prepare_dataset, validate_dataset,
 )
+
+SCRIPT = Path(prepare_data.__file__)
 
 
 def flight_record(**changes):
@@ -29,6 +33,9 @@ def flight_record(**changes):
         "Cancelled": 0,
         "Diverted": 0,
         "ArrDelay": 0,
+        "Flight_Number_Reporting_Airline": 123,
+        "OriginState": "NY",
+        "DestState": "CA",
         # These values are known only after departure and must never be features.
         "DepDelay": 12,
         "ActualElapsedTime": 375,
@@ -137,7 +144,7 @@ def test_only_predeparture_features_and_the_target_are_written(raw_flight):
 
     cleaned, _ = clean_chunk(raw)
 
-    assert list(cleaned.columns) == [*FEATURE_COLUMNS, TARGET_COLUMN]
+    assert list(cleaned.columns) == [*PREDEPARTURE_COLUMNS, TARGET_COLUMN]
     assert "ArrDelay" not in cleaned.columns
     assert "DepDelay" not in cleaned.columns
     assert "ActualElapsedTime" not in cleaned.columns
@@ -210,9 +217,11 @@ def test_preparation_reads_every_month_and_splits_chronologically(monthly_input,
         tables[split_name] = pd.read_parquet(output_dir / f"{split_name}.parquet")
         table = tables[split_name]
         assert len(table) == expected_count
-        assert list(table.columns) == [*FEATURE_COLUMNS, TARGET_COLUMN]
+        assert list(table.columns) == ARROW_SCHEMA.names
         assert set(table[TARGET_COLUMN]) == set(CLASS_NAMES)
         assert not table.isna().any().any()
+        assert table["record_id"].is_unique
+        assert set(table["Flight_Number_Reporting_Airline"]) == {123}
 
     dates = {
         name: pd.to_datetime(table["FlightDate"]) for name, table in tables.items()
@@ -328,7 +337,7 @@ def test_prepare_and_validate_commands(monthly_input, tmp_path):
     prepare = subprocess.run(
         [
             sys.executable,
-            str(Path(__file__).with_name("prepare_data.py")),
+            str(SCRIPT),
             "--input-dir",
             str(monthly_input),
             "--output-dir",
@@ -345,7 +354,7 @@ def test_prepare_and_validate_commands(monthly_input, tmp_path):
     validate = subprocess.run(
         [
             sys.executable,
-            str(Path(__file__).with_name("prepare_data.py")),
+            str(SCRIPT),
             "--check-only",
             "--output-dir",
             str(output_dir),
@@ -358,3 +367,212 @@ def test_prepare_and_validate_commands(monthly_input, tmp_path):
     for filename in ("manifest.json", "quality_report.json"):
         with (output_dir / filename).open(encoding="utf-8") as handle:
             assert isinstance(json.load(handle), dict)
+
+
+@pytest.mark.parametrize("filename", ["manifest.json", "quality_report.json"])
+def test_published_dataset_requires_both_reports(prepared_input, filename):
+    (prepared_input / filename).unlink()
+
+    with pytest.raises(ValueError, match="Missing required report"):
+        validate_dataset(prepared_input)
+
+
+@pytest.mark.parametrize("change", ["feature", "labels"])
+def test_valid_data_changes_with_unchanged_statistics_fail_hash_check(prepared_input, change):
+    path = prepared_input / "train.parquet"
+    table = pd.read_parquet(path)
+    if change == "feature":
+        table.loc[0, "Origin"] = "BOS"
+    else:
+        table.loc[[0, 1], TARGET_COLUMN] = table.loc[[1, 0], TARGET_COLUMN].to_numpy()
+    pq.write_table(pa.Table.from_pandas(table, schema=ARROW_SCHEMA, preserve_index=False), path)
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch for train.parquet"):
+        validate_dataset(prepared_input)
+
+
+def test_report_changes_fail_hash_check(prepared_input):
+    path = prepared_input / "quality_report.json"
+    report = json.loads(path.read_text())
+    report["warnings"].append("This was not in the original report.")
+    prepare_data.write_json(path, report)
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch for quality_report.json"):
+        validate_dataset(prepared_input)
+
+
+def test_missing_output_digest_is_rejected(prepared_input):
+    path = prepared_input / "manifest.json"
+    manifest = json.loads(path.read_text())
+    del manifest["outputs"]["train.parquet"]
+    prepare_data.write_json(path, manifest)
+
+    with pytest.raises(ValueError, match="hashes for every expected output"):
+        validate_dataset(prepared_input)
+
+
+def test_source_verification_is_optional_and_detects_changed_raw_data(prepared_input, monthly_input):
+    validate_dataset(prepared_input, source_dir=monthly_input)
+    path = next((monthly_input / "2022").rglob("*.csv"))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write("\n")
+
+    validate_dataset(prepared_input)
+    with pytest.raises(ValueError, match="Source file does not match"):
+        validate_dataset(prepared_input, source_dir=monthly_input)
+
+
+def test_source_verification_rejects_paths_outside_input_directory(prepared_input, monthly_input):
+    report_path = prepared_input / "quality_report.json"
+    manifest_path = prepared_input / "manifest.json"
+    report = json.loads(report_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    old_path = manifest["sources"][0]["path"]
+    # Use a legacy fixture so the source-path check is tested independently of
+    # the new metadata and quality-report hash checks.
+    downgrade_to_legacy(prepared_input)
+    report = json.loads(report_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    manifest["sources"][0]["path"] = "../outside.csv"
+    next(item for item in report["files"] if item["path"] == old_path)["path"] = "../outside.csv"
+    prepare_data.write_json(report_path, report)
+    prepare_data.write_json(manifest_path, manifest)
+
+    with pytest.raises(ValueError, match="Source path escapes"):
+        validate_dataset(prepared_input, source_dir=monthly_input)
+
+
+def test_cli_check_only_honors_explicit_split_dates(prepared_input):
+    checked = subprocess.run(
+        [sys.executable, str(SCRIPT), "--check-only", "--output-dir", str(prepared_input),
+         "--validation-start", "2023-01-01", "--test-start", "2023-07-01"],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert checked.returncode == 1
+    assert "does not match the saved split boundaries" in checked.stderr
+
+
+@pytest.mark.parametrize("date", ["not-a-date", "", "2023-02-30"])
+def test_cli_check_only_rejects_invalid_explicit_dates(prepared_input, date):
+    checked = subprocess.run(
+        [sys.executable, str(SCRIPT), "--check-only", "--output-dir", str(prepared_input), "--validation-start", date],
+        capture_output=True, text=True, check=False,
+    )
+
+    assert checked.returncode == 1
+    assert "Data preparation failed" in checked.stderr
+
+
+def test_cli_omitted_dates_use_saved_custom_boundaries(monthly_input, tmp_path):
+    output = tmp_path / "custom_dates"
+    prepare_dataset(monthly_input, output, validation_start="2023-01-01", test_start="2023-07-01")
+
+    checked = subprocess.run(
+        [sys.executable, str(SCRIPT), "--check-only", "--output-dir", str(output)],
+        capture_output=True, text=True, check=False,
+    )
+    assert checked.returncode == 0, checked.stderr
+    assert json.loads(checked.stdout)["train"]["max_date"] == "2022-12-15"
+
+
+def downgrade_to_legacy(output_dir):
+    report_path = output_dir / "quality_report.json"
+    manifest_path = output_dir / "manifest.json"
+    report = json.loads(report_path.read_text())
+    manifest = json.loads(manifest_path.read_text())
+    report["schema_version"] = manifest["schema_version"] = "1.0"
+    for name in ("train", "validation", "test"):
+        path = output_dir / f"{name}.parquet"
+        table = pd.read_parquet(path)[[*FEATURE_COLUMNS, TARGET_COLUMN]]
+        pq.write_table(pa.Table.from_pandas(table, schema=LEGACY_ARROW_SCHEMA, preserve_index=False), path)
+        manifest["outputs"][path.name] = prepare_data.sha256_file(path)
+        del report["splits"][name]["class_proportions"]
+    del manifest["outputs"]["quality_report.json"]
+    for key in ("data_period", "quality_policy", "warnings"):
+        del report[key]
+    prepare_data.write_json(report_path, report)
+    prepare_data.write_json(manifest_path, manifest)
+
+
+def test_existing_legacy_datasets_remain_valid_and_hash_protected(prepared_input):
+    downgrade_to_legacy(prepared_input)
+    checks = validate_dataset(prepared_input)
+    assert checks["train"]["rows"] == 54
+    path = prepared_input / "train.parquet"
+    table = pd.read_parquet(path)
+    table.loc[0, "Origin"] = "BOS"
+    pq.write_table(pa.Table.from_pandas(table, schema=LEGACY_ARROW_SCHEMA, preserve_index=False), path)
+
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        validate_dataset(prepared_input)
+
+
+def test_optional_predeparture_fields_can_be_missing_or_invalid(raw_flight):
+    raw = pd.DataFrame([raw_flight(Flight_Number_Reporting_Airline="bad", OriginState="???")])
+    raw = raw.drop(columns="DestState")
+
+    cleaned, counts = clean_chunk(raw)
+
+    assert counts["prepared_rows"] == 1
+    assert cleaned[list(PREDEPARTURE_COLUMNS[-3:])].isna().all().all()
+
+
+def test_source_row_identity_survives_filtering_and_chunk_boundaries(monthly_input, tmp_path):
+    path = next((monthly_input / "2022").rglob("*.csv"))
+    raw = pd.read_csv(path)
+    raw.loc[1, "Cancelled"] = 1
+    raw.to_csv(path, index=False)
+    output = tmp_path / "row_identity"
+    prepare_dataset(monthly_input, output, chunk_size=2)
+    table = pd.read_parquet(output / "train.parquet")
+    source = path.relative_to(monthly_input).as_posix()
+    rows = table.loc[table["source_file"].eq(source)]
+
+    assert rows["source_row"].tolist() == [0, 2]
+    assert rows["record_id"].tolist() == [f"{prepare_data.sha256_file(path)}:0", f"{prepare_data.sha256_file(path)}:2"]
+
+
+def test_future_development_period_is_configurable(tmp_path):
+    source = tmp_path / "future_raw"
+    (source / "2024").mkdir(parents=True)
+    for month in (1, 2, 3):
+        records = [flight_record(FlightDate=f"2024-{month:02d}-15", ArrDelay=delay) for delay in (0, 15, 60)]
+        pd.DataFrame(records).to_csv(source / "2024" / f"flights_2024_{month}.csv", index=False)
+    output = tmp_path / "future_prepared"
+
+    prepare_dataset(source, output, data_start="2024-01-01", data_end="2024-04-01",
+                    validation_start="2024-02-01", test_start="2024-03-01")
+    checks = validate_dataset(output)
+
+    assert checks["test"]["min_date"] == "2024-03-15"
+
+
+def test_missing_class_fails_unless_minimum_is_explicitly_disabled(monthly_input, tmp_path):
+    for path in monthly_input.rglob("*.csv"):
+        raw = pd.read_csv(path)
+        raw["ArrDelay"] = 0
+        raw.to_csv(path, index=False)
+    failed = tmp_path / "missing_classes"
+
+    with pytest.raises(ValueError, match="moderate_delay examples"):
+        prepare_dataset(monthly_input, failed)
+    assert not failed.exists()
+    output = tmp_path / "allowed_missing_classes"
+    prepare_dataset(monthly_input, output, min_class_count=0)
+    assert validate_dataset(output)["test"]["class_counts"]["severe_delay"] == 0
+
+
+def test_class_proportions_and_shift_warnings_are_saved(monthly_input, tmp_path, caplog):
+    for path in (monthly_input / "2023").rglob("*.csv"):
+        if "_10.csv" in path.name or "_11.csv" in path.name or "_12.csv" in path.name:
+            raw = pd.read_csv(path)
+            raw.loc[2, "ArrDelay"] = 0
+            raw.to_csv(path, index=False)
+    output = tmp_path / "shifted"
+
+    report = prepare_dataset(monthly_input, output, min_class_count=0)
+
+    assert report["splits"]["test"]["class_proportions"]["severe_delay"] == 0
+    assert any("test: severe_delay" in warning for warning in report["warnings"])
+    assert "percentage points" in caplog.text
