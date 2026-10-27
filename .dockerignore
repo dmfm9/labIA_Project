@@ -1,0 +1,17 @@
+# Large or local-only files never go into the build context.
+.git/
+.github/
+.venv/
+venv/
+dataset/
+data/
+mlruns/
+mlartifacts/
+mlflow.db
+outputs/
+*.parquet
+*.pdf
+**/__pycache__/
+**/*.egg-info/
+.pytest_cache/
+.DS_Store

@@ -5,6 +5,12 @@
 /data/
 *.parquet
 
+# MLflow runs and training reports
+mlruns/
+mlartifacts/
+mlflow.db
+/outputs/
+
 # Local Python environment and caches
 .venv/
 venv/
