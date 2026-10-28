@@ -1,106 +1,89 @@
 name: 1 - Continuous Integration
-run-name: "${{ github.workflow }}"
-
-permissions: write-all
+run-name: "${{ github.workflow }} · ${{ inputs.trigger_reason || github.event_name }}"
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
-  # Suporte a gatilho para Continuous Training (acionado manualmente ou via API de monitorização)
+    branches: [main]
+  # Gatilho para Continuous Training (manual ou chamado pela monitorização via API).
   workflow_dispatch:
     inputs:
       trigger_reason:
-        description: 'Motivo do re-treino ou execução (ex: Data Drift detetado)'
+        description: "Motivo da execução (ex: data drift detetado)"
         required: false
-        default: 'Manual Trigger'
+        default: "manual"
+
+permissions:
+  contents: read
+  packages: write   # push das imagens para o GHCR
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
-  REGISTRY: ${{ vars.REGISTRY }}
-  MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
-  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
-  MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+  REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
 
 jobs:
-  test-unit:
-    runs-on: ubuntu-latest
+  test:
+    name: Testes
+    runs-on: ubuntu-latest   # Não precisa de MLflow nem de dados: usa dados sintéticos.
     steps:
-      - name: Checkout do repositório
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configurar versão do Python
-        uses: actions/setup-python@v5
-        with: { python-version: '3.13' }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
 
-      - name: Instalar gestor de dependências uv
-        run: pip install uv
-
-      - name: Sincronizar dependências do projeto
-        run: uv sync
-
-      # Bónus DVC: Configurar e descarregar dados versionados (ou executar o prepare_data)
-      - name: Configurar DVC e obter dados atualizados
+      - name: Instalar dependências
         run: |
-          pip install dvc
-          dvc pull || echo "Aviso: DVC remote não configurado ou opcional para esta branch."
+          pip install -r requirements.txt
+          pip install pytest
+          pip install --no-deps -e .
 
-      - name: Executar testes unitários da API
-        run: uv run pytest tests/test_api.py -v
+      - name: Testes unitários e de integração
+        run: pytest -q --ignore=tests/test_e2e.py
 
-      - name: Executar testes unitários de treino
-        run: uv run pytest tests/test_train.py -v
-
-  build-images:
-    name: Build e Push de Imagens Docker
+  build:
+    name: Build ${{ matrix.image }}
+    needs: test
     runs-on: ubuntu-latest
-    needs: test-unit
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: training
+            dockerfile: docker/Dockerfile.train
+          - image: serving
+            dockerfile: docker/Dockerfile.serve
     steps:
-      - name: Checkout do repositório
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configurar Docker Buildx
-        uses: docker/setup-buildx-action@v3
+      # GHCR exige nomes em minúsculas.
+      - name: Definir nome da imagem
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}/${{ matrix.image }}" >> "$GITHUB_ENV"
 
-      - name: Construir imagem Docker de treino
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./training/Dockerfile
-          platforms: linux/amd64
-          push: false
-          tags: training:${{ github.sha }}
-          outputs: type=docker,dest=/tmp/training.tar
+      - uses: docker/setup-buildx-action@v3
 
-      - name: Carregar imagem de treino para o daemon local
-        run: docker load --input /tmp/training.tar
-
-      - name: Construir imagem Docker de serving
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          file: ./serving/Dockerfile.flask
-          platforms: linux/amd64
-          push: false
-          tags: serving:${{ github.sha }}
-          outputs: type=docker,dest=/tmp/serving.tar
-
-      - name: Carregar imagem de serving para o daemon local
-        run: docker load --input /tmp/serving.tar
-
-      - name: Autenticar no GitHub Container Registry (GHCR)
+      - name: Login no GHCR
+        if: github.event_name != 'pull_request'
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publicar imagem de treino no GHCR
-        run: |
-          docker tag training:${{ github.sha }} ${{ env.REGISTRY }}/${{ github.repository }}/training:${{ github.sha }}
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/training:${{ github.sha }}
-
-      - name: Publicar imagem de serving no GHCR
-        run: |
-          docker tag serving:${{ github.sha }} ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.sha }}
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:${{ github.sha }}
+      # Em PRs só se valida que a imagem constrói; só se publica em main/dispatch.
+      - name: Build (e push fora de PRs)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ env.IMAGE }}:${{ github.sha }}
+          labels: org.opencontainers.image.source=https://github.com/${{ github.repository }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,scope=${{ matrix.image }},mode=max
