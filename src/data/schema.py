@@ -1,4 +1,4 @@
-"""Canonical BTS field names and validation shared by preparation and inference."""
+"""BTS column names, data types and input validation."""
 
 import numpy as np
 import pandas as pd
@@ -22,8 +22,8 @@ DEFAULT_VALIDATION_START = "2023-07-01"
 DEFAULT_TEST_START = "2023-10-01"
 NUMERIC_FEATURES = ("CRSDepTime", "CRSArrTime", "CRSElapsedTime", "Distance")
 
-# Explicit aliases only. Marketing-carrier codes are not operating/reporting codes.
-# FL_DATE is shown in the assignment; the full evaluation payload is unconfirmed.
+# These aliases refer to the same BTS fields. Marketing-carrier codes do not.
+# The assignment shows FL_DATE but does not list every evaluation input field.
 COLUMN_ALIASES = {
     "FL_DATE": "FlightDate",
     "OP_UNIQUE_CARRIER": "Reporting_Airline",
@@ -67,7 +67,7 @@ ARROW_SCHEMA = pa.schema([
 
 
 def normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
-    """Coalesce aliases row by row, rejecting conflicting names or duplicate headers."""
+    """Merge aliases into BTS columns, rejecting conflicts and duplicate headers."""
     if not frame.columns.is_unique:
         raise ValueError("Duplicate input column names are not allowed.")
     result = frame.copy()
@@ -88,7 +88,7 @@ def normalize_columns(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def normalize_features(frame: pd.DataFrame) -> pd.DataFrame:
-    """Normalize representations without filtering or reordering any records."""
+    """Convert dates, codes and numbers, keeping all rows in their original order."""
     result = normalize_columns(frame)
     missing = set(FEATURE_COLUMNS) - set(result.columns)
     if missing:
@@ -112,7 +112,9 @@ def valid_hhmm(values: pd.Series) -> pd.Series:
 
 def feature_checks(frame: pd.DataFrame) -> dict[str, pd.Series]:
     checks = {
-        "FlightDate": pd.to_datetime(frame["FlightDate"], format="%Y-%m-%d", errors="coerce").notna(),
+        "FlightDate": pd.to_datetime(
+            frame["FlightDate"], format="%Y-%m-%d", errors="coerce",
+        ).notna(),
     }
     for column, pattern in (
         ("Reporting_Airline", r"[A-Z0-9]{2}(?:\(\d+\))?"),
@@ -131,7 +133,7 @@ def valid_features(frame: pd.DataFrame) -> pd.Series:
 
 
 class InvalidInstances(ValueError):
-    """The serving layer should translate this error to HTTP 422 for the whole batch."""
+    """Invalid prediction inputs; the API should return HTTP 422 for the batch."""
 
     def __init__(self, errors: list[dict]):
         self.errors = errors
@@ -139,19 +141,25 @@ class InvalidInstances(ValueError):
 
 
 def prepare_inference_features(instances: list[dict] | pd.DataFrame) -> pd.DataFrame:
-    """Validate a complete batch, accepting future dates and unseen valid codes.
+    """Validate prediction inputs, including future dates and valid unseen codes.
 
-    No rows are dropped. InvalidInstances.errors uses zero-based input positions.
-    Unknown categorical values still need an appropriate encoder in the model.
+    Keep every row in order, or raise InvalidInstances for the batch. Error
+    positions start at zero. The model's encoder must also handle unseen codes.
     """
     if not isinstance(instances, (list, pd.DataFrame)):
-        raise InvalidInstances([{"index": None, "fields": [], "message": "instances must be an array of objects"}])
+        raise InvalidInstances([
+            {"index": None, "fields": [], "message": "instances must be an array of objects"}
+        ])
     if isinstance(instances, list) and any(not isinstance(row, dict) for row in instances):
-        raise InvalidInstances([{"index": i, "fields": [], "message": "instance must be an object"}
-                                for i, row in enumerate(instances) if not isinstance(row, dict)])
+        raise InvalidInstances([
+            {"index": i, "fields": [], "message": "instance must be an object"}
+            for i, row in enumerate(instances) if not isinstance(row, dict)
+        ])
     frame = pd.DataFrame(instances)
     if frame.empty:
-        raise InvalidInstances([{"index": None, "fields": [], "message": "instances must not be empty"}])
+        raise InvalidInstances([
+            {"index": None, "fields": [], "message": "instances must not be empty"}
+        ])
     try:
         frame = normalize_features(frame)
     except ValueError as error:
@@ -159,7 +167,10 @@ def prepare_inference_features(instances: list[dict] | pd.DataFrame) -> pd.DataF
     checks = feature_checks(frame)
     errors = []
     for position in np.flatnonzero(~valid_features(frame).to_numpy()):
-        errors.append({"index": int(position), "fields": [name for name, valid in checks.items() if not valid.iloc[position]]})
+        errors.append({
+            "index": int(position),
+            "fields": [name for name, valid in checks.items() if not valid.iloc[position]],
+        })
     if errors:
         raise InvalidInstances(errors)
     frame = frame.loc[:, list(FEATURE_COLUMNS)].copy()
