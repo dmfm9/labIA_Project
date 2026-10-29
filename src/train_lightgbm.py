@@ -1,0 +1,239 @@
+"""Train a LightGBM delay-severity classifier, log it to MLflow and write a results report."""
+
+import argparse
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import lightgbm as lgb
+import mlflow
+import numpy as np
+import pandas as pd
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score,
+    precision_recall_fscore_support,
+)
+
+from mlflow.models import ModelSignature
+from mlflow.types import ColSpec, Schema
+
+from data.features import build_features
+from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
+
+CATEGORICAL = ["Reporting_Airline", "Origin", "Dest"]
+DEFAULT_EXPERIMENT = "flight-delay-lightgbm"
+CLASS_INDEX = {name: i for i, name in enumerate(CLASS_NAMES)}
+
+# Declared rather than inferred: all inputs are required, so integer times cannot be missing.
+SIGNATURE = ModelSignature(
+    inputs=Schema([
+        ColSpec("string", "FlightDate"), ColSpec("string", "Reporting_Airline"),
+        ColSpec("string", "Origin"), ColSpec("string", "Dest"),
+        ColSpec("long", "CRSDepTime"), ColSpec("long", "CRSArrTime"),
+        ColSpec("double", "CRSElapsedTime"), ColSpec("double", "Distance"),
+    ]),
+    outputs=Schema([ColSpec("string")]),
+)
+
+
+class DelayModel(mlflow.pyfunc.PythonModel):
+    """Raw BTS records in, delay classes out: the same feature code at train and serve time."""
+
+    def __init__(self, booster: lgb.Booster, categories: dict[str, list[str]]):
+        self.booster = booster
+        self.categories = categories  # learned from training records only
+
+    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
+        X = build_features(model_input)
+        for col, cats in self.categories.items():
+            X[col] = pd.Categorical(X[col], categories=cats)  # unseen codes become NaN
+        proba = self.booster.predict(X)
+        return np.asarray(CLASS_NAMES)[proba.argmax(axis=1)]
+
+
+def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
+    frame = pd.read_parquet(data_dir / f"{split}.parquet")
+    if sample:
+        frame = frame.sample(n=min(sample, len(frame)), random_state=42)
+    X = build_features(frame.loc[:, list(FEATURE_COLUMNS)])
+    y = frame[TARGET_COLUMN].map(CLASS_INDEX)
+    return X, y
+
+
+def fix_categories(X_train: pd.DataFrame, *others: pd.DataFrame) -> dict[str, list[str]]:
+    """Fix category values from training only; unseen codes elsewhere become NaN."""
+    for col in CATEGORICAL:
+        X_train[col] = X_train[col].astype("category")
+        for X in others:
+            X[col] = pd.Categorical(X[col], categories=X_train[col].cat.categories)
+    return {col: X_train[col].cat.categories.tolist() for col in CATEGORICAL}
+
+
+def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dict:
+    """Defaults; early stopping on validation picks the actual number of trees."""
+    return dict(
+        objective="multiclass", n_estimators=n_estimators, learning_rate=0.1, num_leaves=63,
+        class_weight=None if class_weight == "none" else "balanced",
+        random_state=42, n_jobs=-1, verbose=-1,
+    )
+
+
+def experiment_name() -> str:
+    # MLflow reads MLFLOW_TRACKING_URI itself; the CI workflows also set the experiment name.
+    return os.environ.get("MLFLOW_EXPERIMENT_NAME") or DEFAULT_EXPERIMENT
+
+
+def evaluate(y_true: pd.Series, y_pred: np.ndarray) -> dict:
+    """Overall and per-class metrics; macro averages weight the three classes equally."""
+    labels = list(range(len(CLASS_NAMES)))
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, zero_division=0,
+    )
+    return {
+        "rows": int(len(y_true)),
+        "accuracy": accuracy_score(y_true, y_pred),
+        "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
+        "macro_f1": f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0),
+        "per_class": {
+            name: {"precision": precision[i], "recall": recall[i], "f1": f1[i], "support": int(support[i])}
+            for i, name in enumerate(CLASS_NAMES)
+        },
+        # Rows are true classes, columns are predicted classes.
+        "confusion_matrix": confusion_matrix(y_true, y_pred, labels=labels).tolist(),
+    }
+
+
+def flat_metrics(split: str, result: dict) -> dict[str, float]:
+    metrics = {f"{split}_{key}": result[key] for key in ("accuracy", "balanced_accuracy", "macro_f1")}
+    for name, values in result["per_class"].items():
+        for key in ("precision", "recall", "f1"):
+            metrics[f"{split}_{key}_{name}"] = values[key]
+    return metrics
+
+
+def write_report(output_dir: Path, report: dict) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "report.json").write_text(json.dumps(report, indent=2, default=float))
+
+    lines = [
+        "# Training report", "",
+        f"- MLflow run: `{report['run_id']}`",
+        f"- Class weight: `{report['params']['class_weight']}`, training rows: {report['train_rows']:,}",
+        f"- Best iteration: {report['best_iteration']}, training time: {report['training_seconds']:.0f} s",
+        "",
+    ]
+    for split, result in report["evaluation"].items():
+        lines += [
+            f"## {split.capitalize()} ({result['rows']:,} rows)", "",
+            f"Accuracy {result['accuracy']:.3f} · balanced accuracy {result['balanced_accuracy']:.3f} "
+            f"· macro-F1 {result['macro_f1']:.3f}", "",
+            "| Class | Precision | Recall | F1 | Support |", "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        for name, v in result["per_class"].items():
+            lines.append(f"| {name} | {v['precision']:.3f} | {v['recall']:.3f} | {v['f1']:.3f} | {v['support']:,} |")
+        lines += ["", "Confusion matrix (rows: true, columns: predicted)", "",
+                  "| | " + " | ".join(CLASS_NAMES) + " |", "| --- |" + " ---: |" * len(CLASS_NAMES)]
+        for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
+            lines.append(f"| **{name}** | " + " | ".join(f"{n:,}" for n in row) + " |")
+        lines.append("")
+        pd.DataFrame(result["confusion_matrix"], index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(
+            output_dir / f"confusion_matrix_{split}.csv"
+        )
+    (output_dir / "report.md").write_text("\n".join(lines))
+
+
+def print_summary(evaluation: dict) -> None:
+    for split, result in evaluation.items():
+        print(f"\n{split.upper()} ({result['rows']:,} rows)  accuracy {result['accuracy']:.3f}  "
+              f"balanced accuracy {result['balanced_accuracy']:.3f}  macro-F1 {result['macro_f1']:.3f}")
+        print(f"  {'class':<16}{'precision':>10}{'recall':>10}{'f1':>10}{'support':>12}")
+        for name, v in result["per_class"].items():
+            print(f"  {name:<16}{v['precision']:>10.3f}{v['recall']:>10.3f}{v['f1']:>10.3f}{v['support']:>12,}")
+        print("  confusion matrix (rows: true, columns: predicted)")
+        for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
+            print(f"  {name:<16}" + "".join(f"{n:>12,}" for n in row))
+
+
+def main(argv: list[str] | None = None) -> Path:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
+    parser.add_argument("--output-dir", type=Path, default=Path("outputs"),
+                        help="Reports are written to OUTPUT_DIR/<run id>/.")
+    parser.add_argument("--sample", type=int, default=1_000_000, help="Training rows to sample; 0 uses all.")
+    parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
+    parser.add_argument("--n-estimators", type=int, default=2000)
+    parser.add_argument("--evaluate-test", action="store_true",
+                        help="Also score the test split; use only for the final model.")
+    parser.add_argument("--params-file", type=Path,
+                        help="JSON of LightGBM parameters, e.g. best_params.json from tune_lightgbm.py.")
+    args = parser.parse_args(argv)
+
+    X_train, y_train = load("train", args.data_dir, args.sample)
+    X_val, y_val = load("validation", args.data_dir)
+    categories = fix_categories(X_train, X_val)
+
+    params = base_params(args.class_weight, args.n_estimators)
+    if args.params_file:
+        params.update(json.loads(args.params_file.read_text()))
+
+    mlflow.set_experiment(experiment_name())
+    with mlflow.start_run() as run:
+        mlflow.log_params({**params, "sample": args.sample, "train_rows": len(X_train)})
+        if args.params_file:
+            mlflow.log_artifact(str(args.params_file), "params")
+        manifest = args.data_dir / "manifest.json"
+        if manifest.exists():
+            mlflow.log_param("data_manifest_sha256", hashlib.sha256(manifest.read_bytes()).hexdigest())
+            mlflow.log_artifact(str(manifest), "data")
+
+        model = lgb.LGBMClassifier(**params)
+        started = time.perf_counter()
+        model.fit(
+            X_train, y_train,
+            eval_set=[(X_val, y_val)],
+            callbacks=[lgb.early_stopping(30), lgb.log_evaluation(50)],
+        )
+        training_seconds = time.perf_counter() - started
+        mlflow.log_metrics({"training_seconds": training_seconds, "best_iteration": model.best_iteration_})
+
+        python_model = DelayModel(model.booster_, categories)
+        evaluation = {"validation": evaluate(y_val, model.predict(X_val))}
+        if args.evaluate_test:
+            # Score raw test records through the saved wrapper, exactly as the API will.
+            test = pd.read_parquet(args.data_dir / "test.parquet")
+            pred = python_model.predict(None, test.loc[:, list(FEATURE_COLUMNS)])
+            evaluation["test"] = evaluate(test[TARGET_COLUMN].map(CLASS_INDEX), pd.Series(pred).map(CLASS_INDEX))
+        for split, result in evaluation.items():
+            mlflow.log_metrics(flat_metrics(split, result))
+
+        output_dir = args.output_dir / run.info.run_id
+        write_report(output_dir, {
+            "run_id": run.info.run_id,
+            "params": params,
+            "train_rows": len(X_train),
+            "best_iteration": model.best_iteration_,
+            "training_seconds": training_seconds,
+            "evaluation": evaluation,
+        })
+        mlflow.log_artifacts(str(output_dir), "report")
+
+        # Raw records as the API receives them; JSON integers arrive as int64.
+        example = pd.read_parquet(args.data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
+        example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
+        mlflow.pyfunc.log_model(
+            name="model",
+            python_model=python_model,
+            input_example=example,
+            signature=SIGNATURE,
+            code_paths=[str(Path(__file__).parent / "data")],
+        )
+
+    print_summary(evaluation)
+    print(f"\nRun {run.info.run_id}; report written to {output_dir.resolve()}")
+    return output_dir
+
+
+if __name__ == "__main__":
+    main()

@@ -1,125 +1,166 @@
 # Flight delay classification
 
-Data preparation for flight delay classification using the 2022 and 2023 BTS Airline On-Time Performance records. The pipeline cleans the monthly CSV files, assigns delay classes, and creates chronological training, validation, and test datasets.
-
-The repository currently contains the data preparation script, its tests, and a GitHub Actions test workflow. Model training and serving are outside the current implementation.
-
-## Project structure
-
-```text
-.github/workflows/tests.yml   Automated tests
-dataset/2022/                Monthly source CSV files for 2022 (local only)
-dataset/2023/                Monthly source CSV files for 2023 (local only)
-src/prepare_data.py          Data preparation and validation
-src/test_prepare_data.py     Preparation tests
-data/processed/              Generated datasets and reports (local only)
-requirements.txt            Python dependencies
-```
+Data preparation for arrival-delay classification using the 2022 and 2023 BTS flight records. The package produces labelled training, validation, and test datasets and provides shared preprocessing functions.
 
 ## Setup
 
-Python 3.11 is required. Run the following commands in PowerShell from the repository root:
+Python 3.13 is required. Run the following PowerShell commands from the repository root:
 
 ```powershell
-py -3.11 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+py -3.13 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e .
+.\.venv\Scripts\python.exe -m pip check
 ```
 
-These commands use the environment's Python executable directly, so activation is optional. For an activated PowerShell session:
+Dependencies are pinned in `requirements.txt`. The editable installation exposes `prepare_data` and the `data` package.
+
+## Preparation
+
+Source: [BTS Reporting Carrier On-Time Performance](https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FGJ), also available as [monthly archives](https://transtats.bts.gov/PREZIP/).
+
+Extract one CSV per month into `dataset/YEAR/`. Subdirectories are supported; filenames must end in `_YEAR_MONTH.csv`. The default period requires all 24 months of 2022 and 2023.
 
 ```powershell
-.\.venv\Scripts\Activate.ps1
+.\.venv\Scripts\python.exe src\prepare_data.py --input-dir dataset --output-dir data/processed_v2
 ```
 
-After activation, `python` refers to the virtual environment's interpreter. If PowerShell blocks activation, the commands using `.\.venv\Scripts\python.exe` still work.
+The output directory must be new. Processing uses chunks of 100,000 records; `--chunk-size` controls this value. Raw data and generated outputs are excluded from Git.
 
-## Source data
+| Output | Contents |
+| --- | --- |
+| `train.parquet`, `validation.parquet`, `test.parquet` | Cleaned records, labels, and provenance |
+| `quality_report.json` | Exclusions, monthly totals, split counts, class proportions, and warnings |
+| `manifest.json` | Source and output hashes, configuration, code hashes, and package versions |
 
-The source is the [BTS Airline On-Time Performance dataset](https://www.transtats.bts.gov/DL_SelectFields.aspx?gnoyr_VQ=FGJ) specified in the assignment. Preparation requires one extracted CSV for each of the 24 months in 2022 and 2023.
+## Cleaning and splits
 
-It's easier to download from here: https://transtats.bts.gov/PREZIP/
+Eligible records have `Cancelled = 0`, `Diverted = 0`, a finite numeric `ArrDelay`, and valid required features. Negative arrival delays remain valid. Missing or invalid optional fields become null. Exclusion counts account for each removed record once.
 
-Search for On_Time_Reporting_Carrier_On_Time_Performance_1987_present_2022_ and On_Time_Reporting_Carrier_On_Time_Performance_1987_present_2023_
+| Arrival delay in minutes | `delay_class` |
+| --- | --- |
+| Below 15 | `on_time` |
+| At least 15 and below 60 | `moderate_delay` |
+| At least 60 | `severe_delay` |
 
-The script searches recursively inside `dataset/2022/` and `dataset/2023/` for filenames ending in `_YEAR_MONTH.csv`. Extracted monthly subfolders can remain in place. Missing months and duplicate monthly files cause preparation to fail. Dates in retained records must match the month in the filename.
+The default split uses `FlightDate`:
 
-Raw downloads, the virtual environment, and generated datasets are excluded from Git. A fresh clone requires the source CSV files to be downloaded separately.
+| Split | Inclusive date range | Prepared records |
+| --- | --- | ---: |
+| Training | 2022-01-01 to 2023-06-30 | 9,811,966 |
+| Validation | 2023-07-01 to 2023-09-30 | 1,738,087 |
+| Test | 2023-10-01 to 2023-12-31 | 1,725,357 |
 
-## Run preparation
+These partitions evaluate later periods without including validation or test dates in training. Validation and test cover different seasons. The pipeline uses one configurable chronological holdout; record order within a split is not guaranteed.
 
-From the repository root:
+`--validation-start` and `--test-start` set the split boundaries. `--data-start` and `--data-end` set the data period, with an exclusive upper bound. Monthly preparation requires period bounds on the first day of a month. The defaults are 2022-01-01 and 2024-01-01. `clean_chunk(frame, data_start=None, data_end=None)` cleans labelled records without a date restriction or split assignment.
 
-```powershell
-.\.venv\Scripts\python.exe src\prepare_data.py --input-dir dataset --output-dir data/processed
+Every split must contain at least one example per class. `--min-class-count` configures this minimum; 0 disables the class minimum. A change of at least five percentage points in any class proportion relative to training produces a warning. `--class-shift-threshold` controls this threshold, expressed as a proportion.
+
+## Data contract
+
+Required model inputs use canonical BTS names. The normalizer also accepts the aliases below and rejects conflicting values.
+
+| Canonical field | Accepted values | Alias |
+| --- | --- | --- |
+| `FlightDate` | Real date, normalized to YYYY-MM-DD | `FL_DATE` |
+| `Reporting_Airline` | Two-character code with optional numeric suffix, e.g. PA(1) | `OP_UNIQUE_CARRIER` |
+| `Origin` | Three uppercase letters | `ORIGIN` |
+| `Dest` | Three uppercase letters | `DEST` |
+| `CRSDepTime` | Integer local HHMM or 2400 | `CRS_DEP_TIME` |
+| `CRSArrTime` | Integer local HHMM or 2400 | `CRS_ARR_TIME` |
+| `CRSElapsedTime` | Finite positive minutes | `CRS_ELAPSED_TIME` |
+| `Distance` | Finite positive miles | `DISTANCE` |
+
+Scheduled times are int32, duration and distance are float64, and dates and codes are strings. All required fields and the target are non-null.
+
+The dataset also retains nullable `Flight_Number_Reporting_Airline` (positive int32), `OriginState`, and `DestState` (two-letter strings). Their aliases are `OP_CARRIER_FL_NUM`, `ORIGIN_STATE_ABR`, and `DEST_STATE_ABR`.
+
+Provenance fields are `source_file` (relative CSV path), `source_row` (zero-based record index before exclusions), and `record_id` (source SHA-256 followed by a colon and the row index). They are separate from model inputs.
+
+The assignment illustrates `FL_DATE` but does not define the complete evaluation payload. Supported aliases do not establish field availability in that payload.
+
+## Shared preprocessing
+
+`src/data/schema.py` defines `FEATURE_COLUMNS`, `CLASS_NAMES`, schemas, aliases, and validation rules.
+
+```python
+from data.schema import FEATURE_COLUMNS, TARGET_COLUMN
+from data.features import build_features
+
+X_raw = frame.loc[:, list(FEATURE_COLUMNS)]
+y = frame[TARGET_COLUMN]
+X = build_features(X_raw)
 ```
 
-The script processes 100,000 rows at a time and produces:
+`build_features` derives month, weekday, scheduled minutes, and sine/cosine time encodings from the current record. HHMM 0805 becomes 485 minutes; 2400 becomes 0. The function performs no fitting and excludes labels and provenance fields.
 
-- `train.parquet`, `validation.parquet`, and `test.parquet`
-- `quality_report.json` with exclusions, row counts, class counts, and date ranges
-- `manifest.json` with source paths, SHA-256 hashes, settings, code and output hashes, and package versions
+`prepare_inference_features(instances)` accepts future dates and valid unseen airline/airport codes. Accepted batches retain every record in input order. Invalid batches raise `InvalidInstances` with validation details and record positions where applicable.
 
-Preparation validates the generated files before completing the run. The output directory must be new; existing results are preserved. A repeat run can use a different destination, such as `--output-dir data/processed_run2`. The `--chunk-size 50000` option reduces the number of rows processed at once.
+`data.quality.candidate_duplicate_flights(frame)` returns records sharing a complete key of date, airline, flight number, origin, destination, and scheduled departure. It compares all records supplied in the call, excludes missing flight numbers, and does not remove records automatically.
+
+## Training
+
+`src/train_lightgbm.py` trains a LightGBM classifier on the prepared splits, logs parameters, metrics, and the model to MLflow, and writes a results report.
+
+```bash
+.venv/bin/python src/train_lightgbm.py --class-weight balanced
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--data-dir` | `data/processed_v2` | Prepared parquet splits |
+| `--output-dir` | `outputs` | Reports go to `OUTPUT_DIR/<run id>/` |
+| `--sample` | `1000000` | Training rows sampled; `0` uses all |
+| `--class-weight` | `balanced` | `balanced` or `none` |
+| `--n-estimators` | `2000` | Upper bound; early stopping on validation picks the final count |
+| `--evaluate-test` | off | Also scores the test split; reserve for the final model |
+
+Each run writes `report.json`, `report.md`, and `confusion_matrix_<split>.csv` (rows are true classes, columns predicted) and logs them under the run's `report/` artifacts. Metrics are logged per split, e.g. `validation_macro_f1` and `validation_recall_severe_delay`.
+
+The logged model is an MLflow pyfunc that takes raw records with canonical field names, applies `build_features` and the training airline/airport categories, and returns `on_time`, `moderate_delay`, or `severe_delay`. Unseen codes are treated as missing. Callers receiving BTS aliases such as `FL_DATE` normalize them first with `prepare_inference_features`.
+
+`MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`) and `MLFLOW_EXPERIMENT_NAME` the experiment (default `flight-delay-lightgbm`).
+
+### Hyperparameter tuning
+
+`src/tune_lightgbm.py` runs an Optuna study (TPE sampler, seed 42) that maximizes validation macro-F1. Each trial keeps early stopping on validation log-loss, and a median pruner stops trials whose log-loss lags earlier trials. The test split is never read.
+
+```bash
+.venv/bin/python src/tune_lightgbm.py --trials 30
+.venv/bin/python src/train_lightgbm.py --params-file outputs/tuning/best_params.json --sample 0 --evaluate-test
+```
+
+| Parameter | Range |
+| --- | --- |
+| `num_leaves` | 15–255, log scale |
+| `learning_rate` | 0.05–0.3, log scale |
+| `min_child_samples` | 20–500, log scale |
+| `colsample_bytree`, `subsample` | 0.6–1.0 |
+| `reg_lambda` | 0.001–10, log scale |
+
+Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/`.
+
+### Training in Docker
+
+```bash
+docker build -f Dockerfile.train -t flight-train .
+docker run --rm \
+  -v "$PWD/data:/app/data:ro" \
+  -v "$PWD/outputs:/app/outputs" \
+  -v "$PWD/mlruns:$PWD/mlruns" -e MLFLOW_TRACKING_URI="file://$PWD/mlruns" \
+  flight-train --class-weight balanced
+```
+
+Data, reports, and MLflow runs are mounted rather than copied into the image. A local MLflow store is mounted at the same absolute path as on the host so the recorded artifact locations remain valid there; with a tracking server, pass `-e MLFLOW_TRACKING_URI=http://<server>:5000` instead of the last mount.
 
 ## Validation and tests
 
-Validate an existing prepared dataset:
-
 ```powershell
-.\.venv\Scripts\python.exe src\prepare_data.py --check-only --output-dir data/processed
+.\.venv\Scripts\python.exe src\prepare_data.py --check-only --output-dir data/processed_v2
+.\.venv\Scripts\python.exe src\prepare_data.py --check-only --output-dir data/processed_v2 --verify-sources --input-dir dataset
+.\.venv\Scripts\python.exe -m pytest -q
 ```
 
-Run the tests:
+Validation requires both reports and checks schemas, values, split membership, class coverage, row counts, and output SHA-256 hashes. `--verify-sources` also checks raw files. Omitted dates use saved settings; explicit dates must match them. Schema versions 1.0 and 2.0 are supported.
 
-```powershell
-.\.venv\Scripts\python.exe -m pytest
-```
-
-The tests use small CSV fixtures and do not require the downloaded data. GitHub Actions installs `requirements.txt` and runs `python -m pytest` on pushes and pull requests. The workflow also supports manual runs from the Actions tab once it is on the default branch. Pytest discovers additional tests that follow its naming conventions.
-
-## Preparation rules
-
-Records are retained only when `Cancelled` and `Diverted` are both present and zero, and `ArrDelay` is numeric and finite. Negative delays represent early arrivals and remain valid.
-
-| Arrival delay | Target class |
-| --- | --- |
-| Below 15 minutes | `on_time` |
-| At least 15 and below 60 minutes | `moderate_delay` |
-| At least 60 minutes | `severe_delay` |
-
-Records with invalid selected features are removed after the status and arrival-delay checks. Each exclusion is counted once, in that order. The output contains the eight features listed below and the target. Actual arrival delay and other information known only after departure are excluded from the features.
-
-Preparation does not balance classes, remove duplicates, scale or encode features, or clip valid delays.
-
-| Split | Default flight dates |
-| --- | --- |
-| Training | January 2022 to June 2023 |
-| Validation | July to September 2023 |
-| Test | October to December 2023 |
-
-Splits use `FlightDate` to keep later flights out of training, matching the assignment's evaluation on future periods. Records are not shuffled, and sorting within a split is not guaranteed. The boundaries can be changed with `--validation-start YYYY-MM-DD --test-start YYYY-MM-DD`. The assignment's API example uses `FL_DATE`; the downloaded CSV files use `FlightDate`.
-
-## Prepared data format
-
-All fields are required and non-null. Feature names match the downloaded CSV headers.
-
-| Column | Stored type | Meaning and accepted values |
-| --- | --- | --- |
-| `FlightDate` | string | Flight date as `YYYY-MM-DD`; a real date in 2022 or 2023. |
-| `Reporting_Airline` | string | Reporting airline code matching `[A-Z0-9]{2}`. |
-| `Origin` | string | Origin airport code matching `[A-Z]{3}`. |
-| `Dest` | string | Destination airport code matching `[A-Z]{3}`. |
-| `CRSDepTime` | int32 | Scheduled local departure as HHMM; valid hours and minutes, or `2400`. |
-| `CRSArrTime` | int32 | Scheduled local arrival, with the same time rules. |
-| `CRSElapsedTime` | float64 | Scheduled duration in minutes; finite and greater than zero. |
-| `Distance` | float64 | Flight distance in miles; finite and greater than zero. |
-| `delay_class` | string | Target: `on_time`, `moderate_delay`, or `severe_delay`. |
-
-Times are stored as numbers, so `0805` becomes `805`. Each airport uses its local time; `CRSElapsedTime` provides the scheduled duration. All eight features are available before scheduled departure.
-
-For model training, the feature and target columns can be separated as follows:
-
-```python
-X = frame.drop(columns="delay_class")
-y = frame["delay_class"]
-```
+Tests use synthetic data and cover cleaning, split boundaries, reproducibility, integrity checks, aliases, future dates, and training/inference feature consistency.
