@@ -1,6 +1,22 @@
 # Flight delay classification
 
-Data preparation for arrival-delay classification using the 2022 and 2023 BTS flight records. The package produces labelled training, validation, and test datasets and provides shared preprocessing functions.
+This project prepares the 2022 and 2023 BTS flight records for arrival-delay classification. It cleans and labels the records, splits them by date, and shares input validation and feature preparation between training and prediction.
+
+## Files
+
+| Path | Purpose |
+| --- | --- |
+| `src/prepare_data.py` | Read monthly CSVs, clean and label flights, write the splits, and check saved datasets |
+| `src/data/schema.py` | Define columns, types, aliases, and input validation |
+| `src/data/features.py` | Build calendar and scheduled-time features for training and prediction |
+| `src/data/quality.py` | Find possible duplicate flights for review |
+| `tests/` | Check cleaning, splits, saved outputs, and prediction inputs using small synthetic datasets |
+| `dataset/` | Local BTS downloads, ignored by Git |
+| `data/` | Prepared datasets and reports, ignored by Git |
+
+The BTS archives include a `readme.html` with field descriptions. The code only reads CSV files, so these HTML files are optional references. They are already ignored with the rest of `dataset/`.
+
+Keep `tests/` in Git so everyone can run the same checks. Generated files such as `__pycache__/`, `.pytest_cache/`, and coverage reports are already ignored.
 
 ## Setup
 
@@ -12,7 +28,7 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip check
 ```
 
-Dependencies are pinned in `requirements.txt`. The editable installation exposes `prepare_data` and the `data` package.
+`requirements.txt` pins the dependencies. The editable installation makes `prepare_data` and the `data` package available for import.
 
 ## Preparation
 
@@ -34,7 +50,7 @@ The output directory must be new. Processing uses chunks of 100,000 records; `--
 
 ## Cleaning and splits
 
-Eligible records have `Cancelled = 0`, `Diverted = 0`, a finite numeric `ArrDelay`, and valid required features. Negative arrival delays remain valid. Missing or invalid optional fields become null. Exclusion counts account for each removed record once.
+The cleaner keeps flights with `Cancelled = 0`, `Diverted = 0`, a finite numeric `ArrDelay`, and valid required features. Negative delays mean an early arrival and remain valid. Missing or invalid optional fields become null. Each removed record is counted once in the exclusion totals.
 
 | Arrival delay in minutes | `delay_class` |
 | --- | --- |
@@ -50,7 +66,7 @@ The default split uses `FlightDate`:
 | Validation | 2023-07-01 to 2023-09-30 | 1,738,087 |
 | Test | 2023-10-01 to 2023-12-31 | 1,725,357 |
 
-These partitions evaluate later periods without including validation or test dates in training. Validation and test cover different seasons. The pipeline uses one configurable chronological holdout; record order within a split is not guaranteed.
+Training uses the earliest dates, followed by validation and then test. Validation and test cover different seasons. This is a single chronological split with configurable boundaries; record order within a split is not guaranteed.
 
 `--validation-start` and `--test-start` set the split boundaries. `--data-start` and `--data-end` set the data period, with an exclusive upper bound. Monthly preparation requires period bounds on the first day of a month. The defaults are 2022-01-01 and 2024-01-01. `clean_chunk(frame, data_start=None, data_end=None)` cleans labelled records without a date restriction or split assignment.
 
@@ -75,7 +91,7 @@ Scheduled times are int32, duration and distance are float64, and dates and code
 
 The dataset also retains nullable `Flight_Number_Reporting_Airline` (positive int32), `OriginState`, and `DestState` (two-letter strings). Their aliases are `OP_CARRIER_FL_NUM`, `ORIGIN_STATE_ABR`, and `DEST_STATE_ABR`.
 
-Provenance fields are `source_file` (relative CSV path), `source_row` (zero-based record index before exclusions), and `record_id` (source SHA-256 followed by a colon and the row index). They are separate from model inputs.
+Each record can be traced back to its source through `source_file` (relative CSV path), `source_row` (zero-based record index before exclusions), and `record_id` (source SHA-256 followed by a colon and the row index). These fields are separate from model inputs.
 
 The assignment illustrates `FL_DATE` but does not define the complete evaluation payload. Supported aliases do not establish field availability in that payload.
 
@@ -92,9 +108,9 @@ y = frame[TARGET_COLUMN]
 X = build_features(X_raw)
 ```
 
-`build_features` derives month, weekday, scheduled minutes, and sine/cosine time encodings from the current record. HHMM 0805 becomes 485 minutes; 2400 becomes 0. The function performs no fitting and excludes labels and provenance fields.
+`build_features` calculates month, weekday, scheduled minutes, and sine/cosine time encodings for each flight. HHMM 0805 becomes 485 minutes; 2400 becomes 0. The function does not fit anything and leaves out labels and source-tracking fields.
 
-`prepare_inference_features(instances)` accepts future dates and valid unseen airline/airport codes. Accepted batches retain every record in input order. Invalid batches raise `InvalidInstances` with validation details and record positions where applicable.
+`prepare_inference_features(instances)` accepts future dates and valid unseen airline/airport codes. It keeps every record in input order or raises `InvalidInstances` with validation details and record positions where applicable.
 
 `data.quality.candidate_duplicate_flights(frame)` returns records sharing a complete key of date, airline, flight number, origin, destination, and scheduled departure. It compares all records supplied in the call, excludes missing flight numbers, and does not remove records automatically.
 
