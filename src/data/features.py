@@ -1,4 +1,4 @@
-"""Deterministic pre-departure features; use the same function at train and serve time."""
+"""Build the same pre-departure features for training and prediction."""
 
 import numpy as np
 import pandas as pd
@@ -7,10 +7,10 @@ from data.schema import prepare_inference_features
 
 
 def build_features(instances: list[dict] | pd.DataFrame) -> pd.DataFrame:
-    """Derive calendar and time features without fitting on validation/test data.
+    """Build calendar and time features from each flight's scheduled details.
 
-    Categorical encoding, imputation of optional features, and any learned route
-    statistics belong inside a model pipeline fitted on training records only.
+    This function does not fit anything. Fit encoders, imputers and route
+    statistics separately, using training records only.
     """
     frame = prepare_inference_features(instances)
     result = frame[["Reporting_Airline", "Origin", "Dest", "CRSElapsedTime", "Distance"]].copy()
@@ -18,6 +18,7 @@ def build_features(instances: list[dict] | pd.DataFrame) -> pd.DataFrame:
     result["month"] = dates.dt.month.astype("int32")
     result["day_of_week"] = dates.dt.dayofweek.astype("int32")  # Monday = 0
     for source, prefix in (("CRSDepTime", "departure"), ("CRSArrTime", "arrival")):
+        # BTS uses HHMM; 2400 and 0000 both mean midnight.
         minutes = ((frame[source] // 100) * 60 + frame[source] % 100) % 1440
         result[f"{prefix}_minutes"] = minutes.astype("int32")
         angle = 2 * np.pi * minutes / 1440
