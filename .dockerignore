@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+venv
+__pycache__
+*.py[cod]
+.pytest_cache
+.coverage
+htmlcov
+dataset
+data
+2022
+2023
+*.parquet
+*.pdf
+tests
