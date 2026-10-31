@@ -134,14 +134,14 @@ The prediction service is implemented in [`serving/app.py`](serving/app.py).
 It exposes:
 
 - `GET /health` to check whether the model is loaded.
-- `POST /classify` to classify a non-empty JSON array of flights.
+- `POST /classify` to classify flights from an `instances` JSON array.
 
 The API validates the raw flight fields and sends them to the saved MLflow
 model. The model must include the training preprocessing. Predictions are
 returned in the same order as the input:
 
 ```json
-{"predictions": ["on_time", "moderate_delay"]}
+{"classifications": ["on_time", "moderate_delay"]}
 ```
 
 ### Run and test the API
@@ -210,30 +210,57 @@ python -m pytest -q
 
 The API tests use a fake model, so they do not require `MODEL_URI`.
 
-To use a trained MLflow model, set `MODEL_URI` before starting the server:
+### Run the trained model and API locally
+
+Run the following commands from the repository root. First, activate the
+environment and run the tests:
 
 ```powershell
-$env:MODEL_URI = "models:/flight-delay/Production"
-# Or: $env:MODEL_URI = "runs:/<RUN_ID>/model"
+.\.venv\Scripts\Activate.ps1
+python -m pytest -q
 ```
 
-Start the API locally with:
+If a model has not been trained yet, train one:
 
 ```powershell
-python -m flask --app serving.app:app run --host 127.0.0.1 --port 5000
+python src\train_lightgbm.py --class-weight balanced
 ```
 
-The server listens on `http://127.0.0.1:5000`.
+Training prints the MLflow run ID, for example:
 
-Without a valid `MODEL_URI`, the server still starts, but `/health` and
-`/classify` return `503` because no prediction model is available.
+```text
+Run 941d8548665a4ee7b310aae5e483993a; report written to ...
+```
 
-Run these commands from a second PowerShell terminal:
+The local runs are stored in `mlruns`. To see available run IDs:
 
 ```powershell
-Invoke-RestMethod `
-  -Uri http://127.0.0.1:5000/health `
-  -Method Get
+Get-ChildItem -Recurse -Directory .\mlruns |
+  Where-Object { $_.Name -match "^[0-9a-f]{32}$" } |
+  Select-Object Name, LastWriteTime
+```
+
+The recommended way to start the API is the helper script. It automatically
+selects the most recent local MLflow run and configures `MLFLOW_TRACKING_URI`,
+`MODEL_URI`, and `PORT=8080`:
+
+```powershell
+.\scripts\run-serving.ps1
+```
+
+To choose a specific run instead:
+
+```powershell
+.\scripts\run-serving.ps1 -RunId 941d8548665a4ee7b310aae5e483993a
+```
+
+The server listens on `http://127.0.0.1:8080`. Keep this terminal running.
+The model is loaded when the first health or prediction request is received.
+
+In a second PowerShell terminal, check that the model is available:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/health
 ```
 
 With a valid `MODEL_URI`, the expected response is:
@@ -245,7 +272,7 @@ With a valid `MODEL_URI`, the expected response is:
 Send two flights to `/classify`:
 
 ```powershell
-$body = @(
+$instances = @(
   @{
     FlightDate = "2027-01-15"
     Reporting_Airline = "AA"
@@ -266,30 +293,31 @@ $body = @(
     CRSElapsedTime = 360
     Distance = 2475
   }
-) | ConvertTo-Json
+)
+$body = @{ instances = $instances } | ConvertTo-Json -Depth 5
 
 Invoke-RestMethod `
-  -Uri http://127.0.0.1:5000/classify `
+  -Uri http://127.0.0.1:8080/classify `
   -Method Post `
   -ContentType "application/json" `
   -Body $body
 ```
 
-The response must contain exactly two predictions. The values are
+The response must contain exactly two classifications. The values are
 `on_time`, `moderate_delay`, or `severe_delay`; the exact classes depend on
 the trained model.
 
 ### Test invalid requests
 
-An empty list must return HTTP `422`:
+An empty `instances` list must return HTTP `422`:
 
 ```powershell
 try {
   Invoke-RestMethod `
-    -Uri http://127.0.0.1:5000/classify `
+    -Uri http://127.0.0.1:8080/classify `
     -Method Post `
     -ContentType "application/json" `
-    -Body "[]"
+    -Body '{"instances":[]}'
 } catch {
   $_.ErrorDetails.Message
 }
@@ -312,7 +340,7 @@ Start Docker Desktop, then build and run the image:
 ```powershell
 docker build -f serving\Dockerfile.flask -t flight-delay-serving .
 
-docker run --rm -p 5000:5000 `
+docker run --rm -p 8080:8080 `
   -e MODEL_URI="models:/flight-delay/Production" `
   flight-delay-serving
 ```
