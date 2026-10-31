@@ -20,15 +20,29 @@ Keep `tests/` in Git so everyone can run the same checks. Generated files such a
 
 ## Setup
 
-Python 3.13 is required. Run the following PowerShell commands from the repository root:
+Python 3.13 is required. Run the following PowerShell commands from the
+repository root. First, create a virtual environment, activate it, and
+install the project dependencies:
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .
-.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+python -m pip check
 ```
 
-`requirements.txt` pins the dependencies. The editable installation makes `prepare_data` and the `data` package available for import.
+After activation, the terminal prompt includes `(.venv)`. Run the project
+commands, including the tests and API, in this activated terminal. If
+PowerShell blocks activation, allow it for the current terminal with:
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
+.\.venv\Scripts\Activate.ps1
+```
+
+`requirements.txt` pins the dependencies. The editable installation makes
+`prepare_data` and the `data` package available for import. To leave the
+virtual environment, run `deactivate`.
 
 ## Preparation
 
@@ -37,7 +51,7 @@ Source: [BTS Reporting Carrier On-Time Performance](https://www.transtats.bts.go
 Extract one CSV per month into `dataset/YEAR/`. Subdirectories are supported; filenames must end in `_YEAR_MONTH.csv`. The default period requires all 24 months of 2022 and 2023.
 
 ```powershell
-.\.venv\Scripts\python.exe src\prepare_data.py --input-dir dataset --output-dir data/processed_v2
+python src\prepare_data.py --input-dir dataset --output-dir data/processed_v2
 ```
 
 The output directory must be new. Processing uses chunks of 100,000 records; `--chunk-size` controls this value. Raw data and generated outputs are excluded from Git.
@@ -114,6 +128,25 @@ X = build_features(X_raw)
 
 `data.quality.candidate_duplicate_flights(frame)` returns records sharing a complete key of date, airline, flight number, origin, destination, and scheduled departure. It compares all records supplied in the call, excludes missing flight numbers, and does not remove records automatically.
 
+## Prediction API
+
+The prediction service is implemented in [`serving/app.py`](serving/app.py).
+It exposes:
+
+- `GET /health` to check whether the model is loaded.
+- `POST /classify` to classify flights from an `instances` JSON array.
+
+The API validates the raw flight fields and sends them to the saved MLflow
+model. The model must include the training preprocessing. Predictions are
+returned in the same order as the input:
+
+```json
+{"classifications": ["on_time", "moderate_delay"]}
+```
+
+### Run and test the API
+
+Run all automated tests from the repository root:
 ## Training
 
 `src/train_lightgbm.py` trains a LightGBM classifier on the prepared splits, logs parameters, metrics, and the model to MLflow, and writes a results report.
@@ -172,9 +205,153 @@ Data, reports, and MLflow runs are mounted rather than copied into the image. A 
 ## Validation and tests
 
 ```powershell
-.\.venv\Scripts\python.exe src\prepare_data.py --check-only --output-dir data/processed_v2
-.\.venv\Scripts\python.exe src\prepare_data.py --check-only --output-dir data/processed_v2 --verify-sources --input-dir dataset
-.\.venv\Scripts\python.exe -m pytest -q
+python -m pytest -q
+```
+
+The API tests use a fake model, so they do not require `MODEL_URI`.
+
+### Run the trained model and API locally
+
+Run the following commands from the repository root. First, activate the
+environment and run the tests:
+
+```powershell
+.\.venv\Scripts\Activate.ps1
+python -m pytest -q
+```
+
+If a model has not been trained yet, train one:
+
+```powershell
+python src\train_lightgbm.py --class-weight balanced
+```
+
+Training prints the MLflow run ID, for example:
+
+```text
+Run 941d8548665a4ee7b310aae5e483993a; report written to ...
+```
+
+The local runs are stored in `mlruns`. To see available run IDs:
+
+```powershell
+Get-ChildItem -Recurse -Directory .\mlruns |
+  Where-Object { $_.Name -match "^[0-9a-f]{32}$" } |
+  Select-Object Name, LastWriteTime
+```
+
+The recommended way to start the API is the helper script. It automatically
+selects the most recent local MLflow run and configures `MLFLOW_TRACKING_URI`,
+`MODEL_URI`, and `PORT=8080`:
+
+```powershell
+.\scripts\run-serving.ps1
+```
+
+To choose a specific run instead:
+
+```powershell
+.\scripts\run-serving.ps1 -RunId 941d8548665a4ee7b310aae5e483993a
+```
+
+The server listens on `http://127.0.0.1:8080`. Keep this terminal running.
+The model is loaded when the first health or prediction request is received.
+
+In a second PowerShell terminal, check that the model is available:
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8080/health
+```
+
+With a valid `MODEL_URI`, the expected response is:
+
+```json
+{"status": "ok"}
+```
+
+Send two flights to `/classify`:
+
+```powershell
+$instances = @(
+  @{
+    FlightDate = "2027-01-15"
+    Reporting_Airline = "AA"
+    Origin = "JFK"
+    Dest = "LAX"
+    CRSDepTime = 900
+    CRSArrTime = 1200
+    CRSElapsedTime = 360
+    Distance = 2475
+  },
+  @{
+    FlightDate = "2028-05-20"
+    Reporting_Airline = "ZZ"
+    Origin = "QQQ"
+    Dest = "LAX"
+    CRSDepTime = 805
+    CRSArrTime = 1200
+    CRSElapsedTime = 360
+    Distance = 2475
+  }
+)
+$body = @{ instances = $instances } | ConvertTo-Json -Depth 5
+
+Invoke-RestMethod `
+  -Uri http://127.0.0.1:8080/classify `
+  -Method Post `
+  -ContentType "application/json" `
+  -Body $body
+```
+
+The response must contain exactly two classifications. The values are
+`on_time`, `moderate_delay`, or `severe_delay`; the exact classes depend on
+the trained model.
+
+### Test invalid requests
+
+An empty `instances` list must return HTTP `422`:
+
+```powershell
+try {
+  Invoke-RestMethod `
+    -Uri http://127.0.0.1:8080/classify `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body '{"instances":[]}'
+} catch {
+  $_.ErrorDetails.Message
+}
+```
+
+Other responses are:
+
+| Status | Meaning |
+| ---: | --- |
+| `400` | Invalid JSON |
+| `415` | Request is not `application/json` |
+| `422` | Invalid or incomplete flight batch |
+| `503` | Prediction model is unavailable |
+| `500` | Prediction failed or the model returned an invalid response |
+
+### Run with Docker
+
+Start Docker Desktop, then build and run the image:
+
+```powershell
+docker build -f serving\Dockerfile.flask -t flight-delay-serving .
+
+docker run --rm -p 8080:8080 `
+  -e MODEL_URI="models:/flight-delay/Production" `
+  flight-delay-serving
+```
+
+Use the same `/health` and `/classify` requests above to test the container.
+
+## Data validation
+
+```powershell
+python src\prepare_data.py --check-only --output-dir data/processed_v2
+python src\prepare_data.py --check-only --output-dir data/processed_v2 --verify-sources --input-dir dataset
 ```
 
 Validation requires both reports and checks schemas, values, split membership, class coverage, row counts, and output SHA-256 hashes. `--verify-sources` also checks raw files. Omitted dates use saved settings; explicit dates must match them. Schema versions 1.0 and 2.0 are supported.
