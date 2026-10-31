@@ -1,97 +1,135 @@
-
 name: 3 - Continuous Staging
-run-name: "${{ github.workflow }}"
+run-name: "${{ github.workflow }} · ${{ github.sha }}"
 
-permissions: write-all
+# 1) Sobe o serving com o modelo candidato (alias <sha>) e corre os testes E2E.
+# 2) Se passar: alias <sha> -> staging.
+# 3) Quality gate (promote_model.py compara com o modelo em produção): staging -> production.
+# Se qualquer passo falhar, o workflow 4 não corre.
 
 on:
   workflow_run:
     workflows: ["2 - Continuous Delivery"]
     types: [completed]
-
   workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit a validar (o modelo com alias <sha> e a imagem serving:<sha> têm de existir)."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  packages: write   # push das tags staging/production
+
+concurrency:
+  group: mlops-pipeline
+  cancel-in-progress: false
 
 env:
-  REGISTRY: ${{ vars.REGISTRY }}
+  REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
+  SHA: ${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
-  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME }}
-  MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME || 'flight-delay-lightgbm' }}
+  MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME || 'flight-delay-model' }}
+  STAGING_PORT: ${{ vars.STAGING_PORT || '8080' }}
+  SERVING_EXTRA_ARGS: ${{ vars.SERVING_EXTRA_ARGS }}   # ex: -e LOG_LEVEL=debug
 
 jobs:
-  stage-tests:
-    if: ${{ github.event.workflow_run.conclusion == 'success' }}
-    runs-on: ubuntu-latest
+  staging:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.event != 'pull_request')
+    runs-on: ${{ fromJSON(vars.RUNNER_TRAIN || '["ubuntu-latest"]') }}
+    timeout-minutes: 60
 
     steps:
-      - name: Checkout do repositório
-        uses: actions/checkout@v4
+      - name: Verificar configuração
+        run: |
+          [ -n "$MLFLOW_TRACKING_URI" ] || { echo "::error::Variável MLFLOW_TRACKING_URI não definida"; exit 1; }
 
-      - name: Configurar versão do Python
-        uses: actions/setup-python@v5
-        with: { python-version: '3.13' }
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
 
-      - name: Instalar gestor de dependências uv
-        run: pip install uv
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
 
-      - name: Autenticar no GitHub Container Registry (GHCR)
+      # Só o necessário para os testes E2E e para o promote_model.py.
+      - name: Instalar dependências de CI
+        run: pip install -r requirements-ci.txt
+
+      - name: Definir nome da imagem
+        run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}/serving" >> "$GITHUB_ENV"
+
+      - name: Login no GHCR
         uses: docker/login-action@v3
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Descarregar imagem de serving com tag staging
-        run: docker pull ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+      - name: Descarregar imagem de serving do commit
+        run: docker pull "$IMAGE:$SHA"
 
-      - name: Iniciar contentor de serving para validação em staging
+      - name: Iniciar serving em staging (modelo candidato)
         env:
-          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
-          MODEL_ALIAS: ${{ github.event.workflow_run.head_sha || github.sha }}
-          MLFLOW_MODEL_NAME: ${{ env.MLFLOW_MODEL_NAME }}
+          MODEL_ALIAS: ${{ env.SHA }}
         run: |
-          docker run -d \
-            --name serving-app \
-            -p 8080:8080 \
+          docker rm -f serving-staging 2>/dev/null || true
+          docker run -d --name serving-staging \
+            -p "$STAGING_PORT":8080 \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \
-            -e MODEL_ALIAS \
             -e MLFLOW_MODEL_NAME \
-            ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging
+            -e MODEL_ALIAS \
+            $SERVING_EXTRA_ARGS \
+            "$IMAGE:$SHA"
 
-      # Substituição do sleep estático por Health Check dinâmico
-      - name: Health check (Aguardar API de staging)
-        run: |
-          echo "A verificar disponibilidade do serviço em ambiente de staging..."
-          for i in {1..30}; do
-            if curl -s http://localhost:8080/health; then
-              echo -e "\nAPI de staging operacional!"
-              exit 0
-            fi
-            echo "Tentativa $i: aplicação a arrancar, nova tentativa em 2 segundos..."
-            sleep 2
-          done
-          echo "Erro crítico: O contentor de staging excedeu o limite de tempo."
-          docker logs serving-app
-          exit 1
+      - name: Aguardar API (health check)
+        run: bash .github/scripts/wait_for_health.sh "http://localhost:$STAGING_PORT/health" serving-staging 90
 
-      - name: Executar testes End-to-End em Staging
-        run: uv run pytest tests/test_e2e.py -v
-
-      # Gate de Qualidade e Promoção para Produção 
-      - name: Aplicar Gate de Qualidade e promover modelo para produção
+      - name: Testes E2E
         env:
-          MLFLOW_TRACKING_URI: ${{ env.MLFLOW_TRACKING_URI }}
+          BASE_URL: http://localhost:${{ env.STAGING_PORT }}
+        run: pytest tests/test_e2e.py -v
+
+      # Passou os E2E: o candidato fica em staging.
+      - name: Promover modelo <sha> -> staging
+        env:
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          FROM_ALIAS: ${{ env.SHA }}
+          TO_ALIAS: staging
+        run: python model-promotion/promote_model.py
+
+      # promote_model.py aplica o gate sempre que TO_ALIAS=production e sai com erro se o candidato for pior.
+      - name: Quality gate e promoção staging -> production
+        env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           FROM_ALIAS: staging
           TO_ALIAS: production
-        run: uv run python model-promotion/promote_model.py
+        run: python model-promotion/promote_model.py
 
-      - name: Etiquetar e publicar imagem Docker com tag production
+      - name: Publicar tags de imagem staging e production
         run: |
-          docker tag ${{ env.REGISTRY }}/${{ github.repository }}/serving:staging \
-                     ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
-          docker push ${{ env.REGISTRY }}/${{ github.repository }}/serving:production
+          for tag in staging production; do
+            docker tag "$IMAGE:$SHA" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+          done
+
+      - name: Logs do serving (diagnóstico)
+        if: failure()
+        run: docker logs serving-staging || true
+
+      - name: Limpar contentor de staging
+        if: always()
+        run: docker rm -f serving-staging || true
