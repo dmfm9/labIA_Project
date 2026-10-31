@@ -55,9 +55,9 @@ jobs:
       matrix:
         include:
           - image: training
-            dockerfile: docker/Dockerfile.train
+            dockerfile: Dockerfile.train
           - image: serving
-            dockerfile: docker/Dockerfile.serve
+            dockerfile: Dockerfile.serve
     steps:
       - uses: actions/checkout@v4
 

@@ -170,6 +170,13 @@ def main(argv: list[str] | None = None) -> Path:
                         help="JSON of LightGBM parameters, e.g. best_params.json from tune_lightgbm.py.")
     args = parser.parse_args(argv)
 
+    model_name = os.environ.get("MLFLOW_MODEL_NAME")
+    commit_sha = os.environ.get("COMMIT_SHA")
+    if commit_sha and not model_name:
+        raise SystemExit(
+            "COMMIT_SHA is set but MLFLOW_MODEL_NAME is not."
+        )
+
     X_train, y_train = load("train", args.data_dir, args.sample)
     X_val, y_val = load("validation", args.data_dir)
     categories = fix_categories(X_train, X_val)
@@ -222,14 +229,29 @@ def main(argv: list[str] | None = None) -> Path:
         # Raw records as the API receives them; JSON integers arrive as int64.
         example = pd.read_parquet(args.data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
         example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
-        mlflow.pyfunc.log_model(
-            name="model",
-            python_model=python_model,
-            input_example=example,
-            signature=SIGNATURE,
-            code_paths=[str(Path(__file__).parent / "data")],
+        
+        model_name = os.environ.get("MLFLOW_MODEL_NAME")
+        info = mlflow.pyfunc.log_model(
+            name="model", python_model=python_model, input_example=example,
+            signature=SIGNATURE, code_paths=[str(Path(__file__).parent / "data")],
+            registered_model_name=model_name,      
         )
 
+    if model_name:
+        client = mlflow.MlflowClient()
+        version = info.registered_model_version
+        val = evaluation["validation"]
+        tags = {
+            "git_sha": os.environ.get("COMMIT_SHA", "local"),
+            "trigger": os.environ.get("TRIGGER_REASON", "manual"),
+            "validation_macro_f1": f"{val['macro_f1']:.6f}",
+            "validation_recall_severe_delay": f"{val['per_class']['severe_delay']['recall']:.6f}",
+        }
+        for key, value in tags.items():
+            client.set_model_version_tag(model_name, version, key, value)
+        if sha := os.environ.get("COMMIT_SHA"):
+            client.set_registered_model_alias(model_name, sha, version)
+    
     print_summary(evaluation)
     print(f"\nRun {run.info.run_id}; report written to {output_dir.resolve()}")
     return output_dir
