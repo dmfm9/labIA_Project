@@ -147,6 +147,62 @@ returned in the same order as the input:
 ### Run and test the API
 
 Run all automated tests from the repository root:
+## Training
+
+`src/train_lightgbm.py` trains a LightGBM classifier on the prepared splits, logs parameters, metrics, and the model to MLflow, and writes a results report.
+
+```bash
+.venv/bin/python src/train_lightgbm.py --class-weight balanced
+```
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--data-dir` | `data/processed_v2` | Prepared parquet splits |
+| `--output-dir` | `outputs` | Reports go to `OUTPUT_DIR/<run id>/` |
+| `--sample` | `1000000` | Training rows sampled; `0` uses all |
+| `--class-weight` | `balanced` | `balanced` or `none` |
+| `--n-estimators` | `2000` | Upper bound; early stopping on validation picks the final count |
+| `--evaluate-test` | off | Also scores the test split; reserve for the final model |
+
+Each run writes `report.json`, `report.md`, and `confusion_matrix_<split>.csv` (rows are true classes, columns predicted) and logs them under the run's `report/` artifacts. Metrics are logged per split, e.g. `validation_macro_f1` and `validation_recall_severe_delay`.
+
+The logged model is an MLflow pyfunc that takes raw records with canonical field names, applies `build_features` and the training airline/airport categories, and returns `on_time`, `moderate_delay`, or `severe_delay`. Unseen codes are treated as missing. Callers receiving BTS aliases such as `FL_DATE` normalize them first with `prepare_inference_features`.
+
+`MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`) and `MLFLOW_EXPERIMENT_NAME` the experiment (default `flight-delay-lightgbm`).
+
+### Hyperparameter tuning
+
+`src/tune_lightgbm.py` runs an Optuna study (TPE sampler, seed 42) that maximizes validation macro-F1. Each trial keeps early stopping on validation log-loss, and a median pruner stops trials whose log-loss lags earlier trials. The test split is never read.
+
+```bash
+.venv/bin/python src/tune_lightgbm.py --trials 30
+.venv/bin/python src/train_lightgbm.py --params-file outputs/tuning/best_params.json --sample 0 --evaluate-test
+```
+
+| Parameter | Range |
+| --- | --- |
+| `num_leaves` | 15–255, log scale |
+| `learning_rate` | 0.05–0.3, log scale |
+| `min_child_samples` | 20–500, log scale |
+| `colsample_bytree`, `subsample` | 0.6–1.0 |
+| `reg_lambda` | 0.001–10, log scale |
+
+Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/`.
+
+### Training in Docker
+
+```bash
+docker build -f Dockerfile.train -t flight-train .
+docker run --rm \
+  -v "$PWD/data:/app/data:ro" \
+  -v "$PWD/outputs:/app/outputs" \
+  -v "$PWD/mlruns:$PWD/mlruns" -e MLFLOW_TRACKING_URI="file://$PWD/mlruns" \
+  flight-train --class-weight balanced
+```
+
+Data, reports, and MLflow runs are mounted rather than copied into the image. A local MLflow store is mounted at the same absolute path as on the host so the recorded artifact locations remain valid there; with a tracking server, pass `-e MLFLOW_TRACKING_URI=http://<server>:5000` instead of the last mount.
+
+## Validation and tests
 
 ```powershell
 python -m pytest -q

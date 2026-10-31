@@ -14,3 +14,10 @@ data
 *.parquet
 *.pdf
 tests
+# Large or local-only files never go into the build context.
+mlruns/
+mlartifacts/
+mlflow.db
+outputs/
+**/*.egg-info/
+.DS_Store
