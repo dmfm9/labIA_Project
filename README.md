@@ -117,6 +117,8 @@ X = build_features(X_raw)
 
 Each run writes `report.json`, `report.md`, and `confusion_matrix_<split>.csv` (rows are true classes, columns predicted) and logs them under the run's `report/` artifacts. Metrics are logged per split, e.g. `validation_macro_f1` and `validation_recall_severe_delay`.
 
+Besides accuracy, balanced accuracy, macro-F1, and per-class precision/recall/F1, each split reports quadratic weighted kappa (the classes are ordered, so `on_time` predicted as `severe_delay` costs more than as `moderate_delay`), macro one-vs-rest ROC-AUC (ranking quality independent of class weighting), and log-loss (probability calibration). The console summary, report, and MLflow (`training_seconds`, `<split>_predict_seconds`) also record the training time and each split's prediction time. Validation is timed on prepared features; test is timed through the saved model on raw records, so it includes feature building, as in the API.
+
 The logged model is an MLflow pyfunc that takes raw records with canonical field names, applies `build_features` and the training airline/airport categories, and returns `on_time`, `moderate_delay`, or `severe_delay`. Unseen codes are treated as missing. Callers receiving BTS aliases such as `FL_DATE` normalize them first with `prepare_inference_features`.
 
 `MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`) and `MLFLOW_EXPERIMENT_NAME` the experiment (default `flight-delay-lightgbm`).
@@ -139,6 +141,28 @@ The logged model is an MLflow pyfunc that takes raw records with canonical field
 | `reg_lambda` | 0.001–10, log scale |
 
 Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/`.
+
+### XGBoost and random forest
+
+`src/train_xgboost.py` and `src/train_random_forest.py` take the same options as the LightGBM trainer and write the same report, MLflow metrics, and raw-input pyfunc model, so runs can be compared directly. Each run is tagged `model_type`; the default experiments are `flight-delay-xgboost` and `flight-delay-random-forest`, and `MLFLOW_EXPERIMENT_NAME` overrides both. In Docker, choose a trainer with `docker run --entrypoint python ... flight-train src/train_xgboost.py`.
+
+- **XGBoost** uses native categorical splits (`tree_method="hist"`) and early stopping on validation log-loss, like LightGBM. It has no `class_weight` option, so `--class-weight balanced` passes balanced per-row sample weights instead.
+- **Random forest** (scikit-learn) encodes airline and airports as integer codes of the training categories; unseen codes become missing. It has no early stopping, so `--n-estimators` (default `200`) is the final tree count. A minimum leaf of 100 rows and 50% row subsampling per tree keep the saved model to a few hundred MB.
+
+```bash
+.venv/bin/python src/tune_xgboost.py --trials 30
+.venv/bin/python src/train_xgboost.py --params-file outputs/tuning/xgboost/best_params.json --sample 0 --evaluate-test
+
+.venv/bin/python src/tune_random_forest.py --trials 20
+.venv/bin/python src/train_random_forest.py --params-file outputs/tuning/random_forest/best_params.json --evaluate-test
+```
+
+| Model | Tuned parameters |
+| --- | --- |
+| XGBoost | `max_depth` 4–12, `learning_rate` 0.05–0.3 (log), `min_child_weight` 1–100 (log), `colsample_bytree` and `subsample` 0.6–1.0, `reg_lambda` 0.001–10 (log) |
+| Random forest | `min_samples_leaf` 10–500 (log), `max_features` 0.2–0.8, `max_samples` 0.3–1.0, `criterion` gini or entropy |
+
+XGBoost trials use the same median pruner on validation log-loss as LightGBM. Random forest trials have no boosting rounds to report, so they always run to completion with 100 trees each (`--n-estimators`). Results go to `outputs/tuning/<model>/`.
 
 ### Training in Docker
 
