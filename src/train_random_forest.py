@@ -12,6 +12,7 @@ from sklearn.ensemble import RandomForestClassifier
 
 from data.features import build_features
 from data.schema import CLASS_NAMES
+import data.models
 from utils import (
     evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
@@ -27,20 +28,6 @@ def to_codes(X: pd.DataFrame, categories: dict[str, list[str]]) -> pd.DataFrame:
         codes = pd.Categorical(X[col], categories=cats).codes
         X[col] = np.where(codes < 0, np.nan, codes)
     return X
-
-
-class DelayModel(mlflow.pyfunc.PythonModel):
-    """Raw BTS records in, delay classes out: the same feature code at train and serve time."""
-
-    def __init__(self, forest: RandomForestClassifier, categories: dict[str, list[str]]):
-        self.forest = forest
-        self.categories = categories  # learned from training records only
-
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        return self.forest.predict_proba(to_codes(build_features(model_input), self.categories))
-
-    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
-        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
 
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 200) -> dict:
@@ -89,7 +76,7 @@ def main(argv: list[str] | None = None) -> Path:
         training_seconds = time.perf_counter() - started
         mlflow.log_metrics({"training_seconds": training_seconds})
 
-        python_model = DelayModel(model, categories)
+        python_model = data.models.RandomForestDelayModel(model, categories)
         evaluation = {"validation": timed_evaluation(y_val, model.predict_proba, X_val)}
         if args.evaluate_test:
             evaluation["test"] = evaluate_raw_test(python_model, args.data_dir)

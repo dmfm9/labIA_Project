@@ -21,6 +21,7 @@ from mlflow.types import ColSpec, Schema
 
 from data.features import build_features
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
+import data.models
 from utils import (
     evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
@@ -40,29 +41,6 @@ SIGNATURE = ModelSignature(
     ]),
     outputs=Schema([ColSpec("string")]),
 )
-
-
-class DelayModel(mlflow.pyfunc.PythonModel):
-    """Raw BTS records in, delay classes out: the same feature code at train and serve time."""
-
-    def __init__(self, booster: lgb.Booster, categories: dict[str, list[str]]):
-        self.booster = booster
-        self.categories = categories  # learned from training records only
-
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        X = build_features(model_input)
-        for col, cats in self.categories.items():
-            X[col] = pd.Categorical(X[col], categories=cats)  # unseen codes become NaN
-        return self.booster.predict(X)
-
-    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
-        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
-
-
-
-
-
-
 
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dict:
@@ -125,7 +103,7 @@ def prediction_time(result: dict) -> str:
     return f"{seconds:.2f} s ({1e6 * seconds / result['rows']:.1f} µs per row)"
 
 
-def log_serving_model(python_model: DelayModel, data_dir: Path) -> None:
+def log_serving_model(python_model: data.models.LightGBMDelayModel, data_dir: Path) -> None:
     # Raw records as the API receives them; JSON integers arrive as int64.
     example = pd.read_parquet(data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
     example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
@@ -185,7 +163,7 @@ def main(argv: list[str] | None = None) -> Path:
         training_seconds = time.perf_counter() - started
         mlflow.log_metrics({"training_seconds": training_seconds, "best_iteration": model.best_iteration_})
 
-        python_model = DelayModel(model.booster_, categories)
+        python_model = data.models.LightGBMDelayModel(model.booster_, categories)
         evaluation = {"validation": timed_evaluation(y_val, model.predict_proba, X_val)}
         if args.evaluate_test:
             evaluation["test"] = evaluate_raw_test(python_model, args.data_dir)

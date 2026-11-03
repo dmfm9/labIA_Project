@@ -13,6 +13,7 @@ from sklearn.utils.class_weight import compute_sample_weight
 
 from data.features import build_features
 from data.schema import CLASS_NAMES
+import data.models
 from utils import (
     evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
@@ -20,23 +21,6 @@ from utils import (
 
 
 DEFAULT_EXPERIMENT = "flight-delay-xgboost"
-
-
-class DelayModel(mlflow.pyfunc.PythonModel):
-    """Raw BTS records in, delay classes out: the same feature code at train and serve time."""
-
-    def __init__(self, booster: xgb.Booster, categories: dict[str, list[str]]):
-        self.booster = booster  # already cut at the best iteration
-        self.categories = categories  # learned from training records only
-
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        X = build_features(model_input)
-        for col, cats in self.categories.items():
-            X[col] = pd.Categorical(X[col], categories=cats)  # unseen codes become missing
-        return self.booster.predict(xgb.DMatrix(X, enable_categorical=True))
-
-    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
-        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
 
 
 def base_params(n_estimators: int = 2000) -> dict:
@@ -96,7 +80,7 @@ def main(argv: list[str] | None = None) -> Path:
         best_iteration = model.best_iteration + 1  # trees kept; XGBoost counts from 0
         mlflow.log_metrics({"training_seconds": training_seconds, "best_iteration": best_iteration})
 
-        python_model = DelayModel(model.get_booster()[:best_iteration], categories)
+        python_model = data.models.XGBDelayModel(model.get_booster()[:best_iteration], categories)
         evaluation = {"validation": timed_evaluation(y_val, model.predict_proba, X_val)}
         if args.evaluate_test:
             evaluation["test"] = evaluate_raw_test(python_model, args.data_dir)
