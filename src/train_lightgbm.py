@@ -12,8 +12,8 @@ import mlflow
 import numpy as np
 import pandas as pd
 from sklearn.metrics import (
-    accuracy_score, balanced_accuracy_score, confusion_matrix, f1_score,
-    precision_recall_fscore_support,
+    accuracy_score, balanced_accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, log_loss,
+    precision_recall_fscore_support, roc_auc_score,
 )
 
 from mlflow.models import ModelSignature
@@ -45,12 +45,14 @@ class DelayModel(mlflow.pyfunc.PythonModel):
         self.booster = booster
         self.categories = categories  # learned from training records only
 
-    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
+    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
         X = build_features(model_input)
         for col, cats in self.categories.items():
             X[col] = pd.Categorical(X[col], categories=cats)  # unseen codes become NaN
-        proba = self.booster.predict(X)
-        return np.asarray(CLASS_NAMES)[proba.argmax(axis=1)]
+        return self.booster.predict(X)
+
+    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
+        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
 
 
 def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
@@ -80,22 +82,39 @@ def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dic
     )
 
 
-def experiment_name() -> str:
+def experiment_name(default: str = DEFAULT_EXPERIMENT) -> str:
     # MLflow reads MLFLOW_TRACKING_URI itself; the CI workflows also set the experiment name.
-    return os.environ.get("MLFLOW_EXPERIMENT_NAME") or DEFAULT_EXPERIMENT
+    return os.environ.get("MLFLOW_EXPERIMENT_NAME") or default
 
 
-def evaluate(y_true: pd.Series, y_pred: np.ndarray) -> dict:
-    """Overall and per-class metrics; macro averages weight the three classes equally."""
+SCALAR_METRICS = (
+    "accuracy", "balanced_accuracy", "macro_f1", "quadratic_kappa", "roc_auc", "log_loss", "predict_seconds",
+)
+
+
+def evaluate(y_true: pd.Series, y_pred: np.ndarray, proba: np.ndarray | None = None) -> dict:
+    """Overall and per-class metrics; macro averages weight the three classes equally.
+
+    Quadratic kappa treats the classes as ordered, so on_time predicted as severe_delay costs
+    more than as moderate_delay. With probabilities, macro one-vs-rest ROC-AUC measures ranking
+    independently of the class weighting, and log-loss measures calibration.
+    """
     labels = list(range(len(CLASS_NAMES)))
     precision, recall, f1, support = precision_recall_fscore_support(
         y_true, y_pred, labels=labels, zero_division=0,
     )
-    return {
+    result = {
         "rows": int(len(y_true)),
         "accuracy": accuracy_score(y_true, y_pred),
         "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
         "macro_f1": f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0),
+        "quadratic_kappa": cohen_kappa_score(y_true, y_pred, labels=labels, weights="quadratic"),
+    }
+    if proba is not None:
+        result["log_loss"] = log_loss(y_true, proba, labels=labels)
+        if set(y_true) == set(labels):  # ROC-AUC is undefined for a class with no examples
+            result["roc_auc"] = roc_auc_score(y_true, proba, labels=labels, multi_class="ovr", average="macro")
+    return result | {
         "per_class": {
             name: {"precision": precision[i], "recall": recall[i], "f1": f1[i], "support": int(support[i])}
             for i, name in enumerate(CLASS_NAMES)
@@ -105,8 +124,31 @@ def evaluate(y_true: pd.Series, y_pred: np.ndarray) -> dict:
     }
 
 
+def timed_evaluation(y_true: pd.Series, predict_proba, X: pd.DataFrame) -> dict:
+    """Score one split, timing the prediction call alone."""
+    started = time.perf_counter()
+    proba = predict_proba(X)
+    seconds = time.perf_counter() - started
+    return {**evaluate(y_true, proba.argmax(axis=1), proba), "predict_seconds": seconds}
+
+
+def headline(result: dict) -> str:
+    parts = [f"accuracy {result['accuracy']:.3f}", f"balanced accuracy {result['balanced_accuracy']:.3f}",
+             f"macro-F1 {result['macro_f1']:.3f}", f"quadratic kappa {result['quadratic_kappa']:.3f}"]
+    if "roc_auc" in result:
+        parts.append(f"ROC-AUC {result['roc_auc']:.3f}")
+    if "log_loss" in result:
+        parts.append(f"log-loss {result['log_loss']:.3f}")
+    return " · ".join(parts)
+
+
+def prediction_time(result: dict) -> str:
+    seconds = result["predict_seconds"]
+    return f"{seconds:.2f} s ({1e6 * seconds / result['rows']:.1f} µs per row)"
+
+
 def flat_metrics(split: str, result: dict) -> dict[str, float]:
-    metrics = {f"{split}_{key}": result[key] for key in ("accuracy", "balanced_accuracy", "macro_f1")}
+    metrics = {f"{split}_{key}": result[key] for key in SCALAR_METRICS if key in result}
     for name, values in result["per_class"].items():
         for key in ("precision", "recall", "f1"):
             metrics[f"{split}_{key}_{name}"] = values[key]
@@ -121,14 +163,15 @@ def write_report(output_dir: Path, report: dict) -> None:
         "# Training report", "",
         f"- MLflow run: `{report['run_id']}`",
         f"- Class weight: `{report['params']['class_weight']}`, training rows: {report['train_rows']:,}",
-        f"- Best iteration: {report['best_iteration']}, training time: {report['training_seconds']:.0f} s",
-        "",
     ]
+    if report.get("best_iteration") is not None:  # models without early stopping omit it
+        lines.append(f"- Best iteration: {report['best_iteration']}")
+    lines += [f"- Training time: {report['training_seconds']:.0f} s", ""]
     for split, result in report["evaluation"].items():
         lines += [
             f"## {split.capitalize()} ({result['rows']:,} rows)", "",
-            f"Accuracy {result['accuracy']:.3f} · balanced accuracy {result['balanced_accuracy']:.3f} "
-            f"· macro-F1 {result['macro_f1']:.3f}", "",
+            headline(result), "",
+            f"Prediction time: {prediction_time(result)}", "",
             "| Class | Precision | Recall | F1 | Support |", "| --- | ---: | ---: | ---: | ---: |",
         ]
         for name, v in result["per_class"].items():
@@ -144,16 +187,48 @@ def write_report(output_dir: Path, report: dict) -> None:
     (output_dir / "report.md").write_text("\n".join(lines))
 
 
-def print_summary(evaluation: dict) -> None:
+def print_summary(evaluation: dict, training_seconds: float) -> None:
+    print(f"\nTRAINING TIME {training_seconds:.1f} s")
     for split, result in evaluation.items():
-        print(f"\n{split.upper()} ({result['rows']:,} rows)  accuracy {result['accuracy']:.3f}  "
-              f"balanced accuracy {result['balanced_accuracy']:.3f}  macro-F1 {result['macro_f1']:.3f}")
+        print(f"\n{split.upper()} ({result['rows']:,} rows)  {headline(result)}")
+        print(f"  prediction time {prediction_time(result)}")
         print(f"  {'class':<16}{'precision':>10}{'recall':>10}{'f1':>10}{'support':>12}")
         for name, v in result["per_class"].items():
             print(f"  {name:<16}{v['precision']:>10.3f}{v['recall']:>10.3f}{v['f1']:>10.3f}{v['support']:>12,}")
         print("  confusion matrix (rows: true, columns: predicted)")
         for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
             print(f"  {name:<16}" + "".join(f"{n:>12,}" for n in row))
+
+
+def log_data_manifest(data_dir: Path) -> None:
+    manifest = data_dir / "manifest.json"
+    if manifest.exists():
+        mlflow.log_param("data_manifest_sha256", hashlib.sha256(manifest.read_bytes()).hexdigest())
+        mlflow.log_artifact(str(manifest), "data")
+
+
+def evaluate_raw_test(python_model: DelayModel, data_dir: Path) -> dict:
+    """Score raw test records through the saved wrapper, exactly as the API will.
+
+    The timing therefore includes building features from the raw records.
+    """
+    test = pd.read_parquet(data_dir / "test.parquet")
+    return timed_evaluation(
+        test[TARGET_COLUMN].map(CLASS_INDEX), python_model.predict_proba, test.loc[:, list(FEATURE_COLUMNS)],
+    )
+
+
+def log_serving_model(python_model: DelayModel, data_dir: Path) -> None:
+    # Raw records as the API receives them; JSON integers arrive as int64.
+    example = pd.read_parquet(data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
+    example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
+    mlflow.pyfunc.log_model(
+        name="model",
+        python_model=python_model,
+        input_example=example,
+        signature=SIGNATURE,
+        code_paths=[str(Path(__file__).parent / "data")],
+    )
 
 
 def main(argv: list[str] | None = None) -> Path:
@@ -187,13 +262,11 @@ def main(argv: list[str] | None = None) -> Path:
 
     mlflow.set_experiment(experiment_name())
     with mlflow.start_run() as run:
+        mlflow.set_tag("model_type", "lightgbm")
         mlflow.log_params({**params, "sample": args.sample, "train_rows": len(X_train)})
         if args.params_file:
             mlflow.log_artifact(str(args.params_file), "params")
-        manifest = args.data_dir / "manifest.json"
-        if manifest.exists():
-            mlflow.log_param("data_manifest_sha256", hashlib.sha256(manifest.read_bytes()).hexdigest())
-            mlflow.log_artifact(str(manifest), "data")
+        log_data_manifest(args.data_dir)
 
         model = lgb.LGBMClassifier(**params)
         started = time.perf_counter()
@@ -206,12 +279,9 @@ def main(argv: list[str] | None = None) -> Path:
         mlflow.log_metrics({"training_seconds": training_seconds, "best_iteration": model.best_iteration_})
 
         python_model = DelayModel(model.booster_, categories)
-        evaluation = {"validation": evaluate(y_val, model.predict(X_val))}
+        evaluation = {"validation": timed_evaluation(y_val, model.predict_proba, X_val)}
         if args.evaluate_test:
-            # Score raw test records through the saved wrapper, exactly as the API will.
-            test = pd.read_parquet(args.data_dir / "test.parquet")
-            pred = python_model.predict(None, test.loc[:, list(FEATURE_COLUMNS)])
-            evaluation["test"] = evaluate(test[TARGET_COLUMN].map(CLASS_INDEX), pd.Series(pred).map(CLASS_INDEX))
+            evaluation["test"] = evaluate_raw_test(python_model, args.data_dir)
         for split, result in evaluation.items():
             mlflow.log_metrics(flat_metrics(split, result))
 
