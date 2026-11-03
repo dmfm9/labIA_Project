@@ -21,6 +21,10 @@ from mlflow.types import ColSpec, Schema
 
 from data.features import build_features
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
+from utils import (
+    evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
+    log_and_register, print_summary, timed_evaluation, write_report,
+)
 
 CATEGORICAL = ["Reporting_Airline", "Origin", "Dest"]
 DEFAULT_EXPERIMENT = "flight-delay-lightgbm"
@@ -55,22 +59,10 @@ class DelayModel(mlflow.pyfunc.PythonModel):
         return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
 
 
-def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
-    frame = pd.read_parquet(data_dir / f"{split}.parquet")
-    if sample:
-        frame = frame.sample(n=min(sample, len(frame)), random_state=42)
-    X = build_features(frame.loc[:, list(FEATURE_COLUMNS)])
-    y = frame[TARGET_COLUMN].map(CLASS_INDEX)
-    return X, y
 
 
-def fix_categories(X_train: pd.DataFrame, *others: pd.DataFrame) -> dict[str, list[str]]:
-    """Fix category values from training only; unseen codes elsewhere become NaN."""
-    for col in CATEGORICAL:
-        X_train[col] = X_train[col].astype("category")
-        for X in others:
-            X[col] = pd.Categorical(X[col], categories=X_train[col].cat.categories)
-    return {col: X_train[col].cat.categories.tolist() for col in CATEGORICAL}
+
+
 
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dict:
@@ -80,12 +72,6 @@ def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dic
         class_weight=None if class_weight == "none" else "balanced",
         random_state=42, n_jobs=-1, verbose=-1,
     )
-
-
-def experiment_name(default: str = DEFAULT_EXPERIMENT) -> str:
-    # MLflow reads MLFLOW_TRACKING_URI itself; the CI workflows also set the experiment name.
-    return os.environ.get("MLFLOW_EXPERIMENT_NAME") or default
-
 
 SCALAR_METRICS = (
     "accuracy", "balanced_accuracy", "macro_f1", "quadratic_kappa", "roc_auc", "log_loss", "predict_seconds",
@@ -124,14 +110,6 @@ def evaluate(y_true: pd.Series, y_pred: np.ndarray, proba: np.ndarray | None = N
     }
 
 
-def timed_evaluation(y_true: pd.Series, predict_proba, X: pd.DataFrame) -> dict:
-    """Score one split, timing the prediction call alone."""
-    started = time.perf_counter()
-    proba = predict_proba(X)
-    seconds = time.perf_counter() - started
-    return {**evaluate(y_true, proba.argmax(axis=1), proba), "predict_seconds": seconds}
-
-
 def headline(result: dict) -> str:
     parts = [f"accuracy {result['accuracy']:.3f}", f"balanced accuracy {result['balanced_accuracy']:.3f}",
              f"macro-F1 {result['macro_f1']:.3f}", f"quadratic kappa {result['quadratic_kappa']:.3f}"]
@@ -145,77 +123,6 @@ def headline(result: dict) -> str:
 def prediction_time(result: dict) -> str:
     seconds = result["predict_seconds"]
     return f"{seconds:.2f} s ({1e6 * seconds / result['rows']:.1f} µs per row)"
-
-
-def flat_metrics(split: str, result: dict) -> dict[str, float]:
-    metrics = {f"{split}_{key}": result[key] for key in SCALAR_METRICS if key in result}
-    for name, values in result["per_class"].items():
-        for key in ("precision", "recall", "f1"):
-            metrics[f"{split}_{key}_{name}"] = values[key]
-    return metrics
-
-
-def write_report(output_dir: Path, report: dict) -> None:
-    output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "report.json").write_text(json.dumps(report, indent=2, default=float))
-
-    lines = [
-        "# Training report", "",
-        f"- MLflow run: `{report['run_id']}`",
-        f"- Class weight: `{report['params']['class_weight']}`, training rows: {report['train_rows']:,}",
-    ]
-    if report.get("best_iteration") is not None:  # models without early stopping omit it
-        lines.append(f"- Best iteration: {report['best_iteration']}")
-    lines += [f"- Training time: {report['training_seconds']:.0f} s", ""]
-    for split, result in report["evaluation"].items():
-        lines += [
-            f"## {split.capitalize()} ({result['rows']:,} rows)", "",
-            headline(result), "",
-            f"Prediction time: {prediction_time(result)}", "",
-            "| Class | Precision | Recall | F1 | Support |", "| --- | ---: | ---: | ---: | ---: |",
-        ]
-        for name, v in result["per_class"].items():
-            lines.append(f"| {name} | {v['precision']:.3f} | {v['recall']:.3f} | {v['f1']:.3f} | {v['support']:,} |")
-        lines += ["", "Confusion matrix (rows: true, columns: predicted)", "",
-                  "| | " + " | ".join(CLASS_NAMES) + " |", "| --- |" + " ---: |" * len(CLASS_NAMES)]
-        for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
-            lines.append(f"| **{name}** | " + " | ".join(f"{n:,}" for n in row) + " |")
-        lines.append("")
-        pd.DataFrame(result["confusion_matrix"], index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(
-            output_dir / f"confusion_matrix_{split}.csv"
-        )
-    (output_dir / "report.md").write_text("\n".join(lines))
-
-
-def print_summary(evaluation: dict, training_seconds: float) -> None:
-    print(f"\nTRAINING TIME {training_seconds:.1f} s")
-    for split, result in evaluation.items():
-        print(f"\n{split.upper()} ({result['rows']:,} rows)  {headline(result)}")
-        print(f"  prediction time {prediction_time(result)}")
-        print(f"  {'class':<16}{'precision':>10}{'recall':>10}{'f1':>10}{'support':>12}")
-        for name, v in result["per_class"].items():
-            print(f"  {name:<16}{v['precision']:>10.3f}{v['recall']:>10.3f}{v['f1']:>10.3f}{v['support']:>12,}")
-        print("  confusion matrix (rows: true, columns: predicted)")
-        for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
-            print(f"  {name:<16}" + "".join(f"{n:>12,}" for n in row))
-
-
-def log_data_manifest(data_dir: Path) -> None:
-    manifest = data_dir / "manifest.json"
-    if manifest.exists():
-        mlflow.log_param("data_manifest_sha256", hashlib.sha256(manifest.read_bytes()).hexdigest())
-        mlflow.log_artifact(str(manifest), "data")
-
-
-def evaluate_raw_test(python_model: DelayModel, data_dir: Path) -> dict:
-    """Score raw test records through the saved wrapper, exactly as the API will.
-
-    The timing therefore includes building features from the raw records.
-    """
-    test = pd.read_parquet(data_dir / "test.parquet")
-    return timed_evaluation(
-        test[TARGET_COLUMN].map(CLASS_INDEX), python_model.predict_proba, test.loc[:, list(FEATURE_COLUMNS)],
-    )
 
 
 def log_serving_model(python_model: DelayModel, data_dir: Path) -> None:
@@ -322,7 +229,8 @@ def main(argv: list[str] | None = None) -> Path:
         if sha := os.environ.get("COMMIT_SHA"):
             client.set_registered_model_alias(model_name, sha, version)
     
-    print_summary(evaluation)
+    log_and_register(python_model, args.data_dir, evaluation)
+    print_summary(evaluation, training_seconds)
     print(f"\nRun {run.info.run_id}; report written to {output_dir.resolve()}")
     return output_dir
 

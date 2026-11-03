@@ -13,10 +13,11 @@ from sklearn.utils.class_weight import compute_sample_weight
 
 from data.features import build_features
 from data.schema import CLASS_NAMES
-from train_lightgbm import (
+from utils import (
     evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
-    log_serving_model, print_summary, timed_evaluation, write_report,
+    log_and_register, print_summary, timed_evaluation, write_report,
 )
+
 
 DEFAULT_EXPERIMENT = "flight-delay-xgboost"
 
@@ -113,7 +114,7 @@ def main(argv: list[str] | None = None) -> Path:
         })
         mlflow.log_artifacts(str(output_dir), "report")
 
-        log_serving_model(python_model, args.data_dir)
+        log_and_register(python_model, args.data_dir, evaluation)
 
     print_summary(evaluation, training_seconds)
     print(f"\nRun {run.info.run_id}; report written to {output_dir.resolve()}")
