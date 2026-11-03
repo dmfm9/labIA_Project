@@ -1,7 +1,7 @@
 import mlflow.pyfunc
 import numpy as np
 import pandas as pd
-from labIA_Project.src.train_random_forest import to_codes
+from train_random_forest import to_codes
 import xgboost as xgb
 import lightgbm as lgb
 from sklearn.ensemble import RandomForestClassifier
