@@ -2,7 +2,7 @@
 
 import pytest
 
-from labIA_Project.src.serving.app import create_app
+from src.serving.app import create_app
 
 
 def flight(**changes):
