@@ -60,7 +60,7 @@ jobs:
           - image: training
             dockerfile: Dockerfile.train
           - image: serving
-            dockerfile: Dockerfile.serve
+            dockerfile: src/serving/Dockerfile.flask
     steps:
       - uses: actions/checkout@v4
 
