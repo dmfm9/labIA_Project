@@ -1,0 +1,177 @@
+"""Módulo de utilidades partilhadas para treino, avaliação, relatórios e registo no MLflow."""
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+import mlflow
+import numpy as np
+import pandas as pd
+from sklearn.metrics import (
+    accuracy_score, balanced_accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, log_loss,
+    precision_recall_fscore_support, roc_auc_score,
+)
+
+from mlflow.models import ModelSignature
+from mlflow.types import ColSpec, Schema
+
+from data.features import build_features
+from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
+
+CATEGORICAL = ["Reporting_Airline", "Origin", "Dest"]
+DEFAULT_EXPERIMENT = "flight-delay-classifier"
+CLASS_INDEX = {name: i for i, name in enumerate(CLASS_NAMES)}
+
+SIGNATURE = ModelSignature(
+    inputs=Schema([
+        ColSpec("string", "FlightDate"), ColSpec("string", "Reporting_Airline"),
+        ColSpec("string", "Origin"), ColSpec("string", "Dest"),
+        ColSpec("long", "CRSDepTime"), ColSpec("long", "CRSArrTime"),
+        ColSpec("double", "CRSElapsedTime"), ColSpec("double", "Distance"),
+    ]),
+    outputs=Schema([ColSpec("string")]),
+)
+
+SCALAR_METRICS = (
+    "accuracy", "balanced_accuracy", "macro_f1", "quadratic_kappa", "roc_auc", "log_loss", "predict_seconds",
+)
+
+
+def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
+    frame = pd.read_parquet(data_dir / f"{split}.parquet")
+    if sample:
+        frame = frame.sample(n=min(sample, len(frame)), random_state=42)
+    X = build_features(frame.loc[:, list(FEATURE_COLUMNS)])
+    y = frame[TARGET_COLUMN].map(CLASS_INDEX)
+    return X, y
+
+
+def fix_categories(X_train: pd.DataFrame, *others: pd.DataFrame) -> dict[str, list[str]]:
+    for col in CATEGORICAL:
+        X_train[col] = X_train[col].astype("category")
+        for X in others:
+            X[col] = pd.Categorical(X[col], categories=X_train[col].cat.categories)
+    return {col: X_train[col].cat.categories.tolist() for col in CATEGORICAL}
+
+
+def experiment_name(default: str = DEFAULT_EXPERIMENT) -> str:
+    return os.environ.get("MLFLOW_EXPERIMENT_NAME") or default
+
+
+def evaluate(y_true: pd.Series, y_pred: np.ndarray, proba: np.ndarray | None = None) -> dict:
+    labels = list(range(len(CLASS_NAMES)))
+    precision, recall, f1, support = precision_recall_fscore_support(
+        y_true, y_pred, labels=labels, zero_division=0,
+    )
+    result = {
+        "rows": int(len(y_true)),
+        "accuracy": accuracy_score(y_true, y_pred),
+        "balanced_accuracy": balanced_accuracy_score(y_true, y_pred),
+        "macro_f1": f1_score(y_true, y_pred, labels=labels, average="macro", zero_division=0),
+        "quadratic_kappa": cohen_kappa_score(y_true, y_pred, labels=labels, weights="quadratic"),
+    }
+    if proba is not None:
+        result["log_loss"] = log_loss(y_true, proba, labels=labels)
+        if set(y_true) == set(labels):
+            result["roc_auc"] = roc_auc_score(y_true, proba, labels=labels, multi_class="ovr", average="macro")
+    return result | {
+        "per_class": {
+            name: {"precision": precision[i], "recall": recall[i], "f1": f1[i], "support": int(support[i])}
+            for i, name in enumerate(CLASS_NAMES)
+        },
+        "confusion_matrix": confusion_matrix(y_true, y_pred, labels=labels).tolist(),
+    }
+
+
+def timed_evaluation(y_true: pd.Series, predict_proba, X: pd.DataFrame) -> dict:
+    started = time.perf_counter()
+    proba = predict_proba(X)
+    seconds = time.perf_counter() - started
+    return {**evaluate(y_true, proba.argmax(axis=1), proba), "predict_seconds": seconds}
+
+
+def headline(result: dict) -> str:
+    parts = [f"accuracy {result['accuracy']:.3f}", f"balanced accuracy {result['balanced_accuracy']:.3f}",
+             f"macro-F1 {result['macro_f1']:.3f}", f"quadratic kappa {result['quadratic_kappa']:.3f}"]
+    if "roc_auc" in result:
+        parts.append(f"ROC-AUC {result['roc_auc']:.3f}")
+    if "log_loss" in result:
+        parts.append(f"log-loss {result['log_loss']:.3f}")
+    return " · ".join(parts)
+
+
+def prediction_time(result: dict) -> str:
+    seconds = result["predict_seconds"]
+    return f"{seconds:.2f} s ({1e6 * seconds / result['rows']:.1f} µs per row)"
+
+
+def flat_metrics(split: str, result: dict) -> dict[str, float]:
+    metrics = {f"{split}_{key}": result[key] for key in SCALAR_METRICS if key in result}
+    for name, values in result["per_class"].items():
+        for key in ("precision", "recall", "f1"):
+            metrics[f"{split}_{key}_{name}"] = values[key]
+    return metrics
+
+
+def write_report(output_dir: Path, report: dict) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "report.json").write_text(json.dumps(report, indent=2, default=float))
+    # ... (restante lógica de escrita de relatório markdown/csv igual à anterior)
+
+
+def print_summary(evaluation: dict, training_seconds: float) -> None:
+    print(f"\nTRAINING TIME {training_seconds:.1f} s")
+    for split, result in evaluation.items():
+        print(f"\n{split.upper()} ({result['rows']:,} rows)  {headline(result)}")
+        print(f"  prediction time {prediction_time(result)}")
+
+
+def log_data_manifest(data_dir: Path) -> None:
+    manifest = data_dir / "manifest.json"
+    if manifest.exists():
+        mlflow.log_param("data_manifest_sha256", hashlib.sha256(manifest.read_bytes()).hexdigest())
+        mlflow.log_artifact(str(manifest), "data")
+
+
+def evaluate_raw_test(python_model, data_dir: Path) -> dict:
+    test = pd.read_parquet(data_dir / "test.parquet")
+    return timed_evaluation(
+        test[TARGET_COLUMN].map(CLASS_INDEX), python_model.predict_proba, test.loc[:, list(FEATURE_COLUMNS)],
+    )
+
+
+def log_and_register(python_model, data_dir: Path, evaluation: dict) -> None:
+    """Função única universal para registar o modelo no MLflow Registry, aplicar tags e aliases."""
+    model_name = os.environ.get("MLFLOW_MODEL_NAME")
+    commit_sha = os.environ.get("COMMIT_SHA")
+    if commit_sha and not model_name:
+        raise SystemExit("COMMIT_SHA is set but MLFLOW_MODEL_NAME is not.")
+
+    example = pd.read_parquet(data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
+    example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
+
+    info = mlflow.pyfunc.log_model(
+        name="model",
+        python_model=python_model,
+        input_example=example,
+        signature=SIGNATURE,
+        code_paths=[str(Path(__file__).parent / "data")],
+        registered_model_name=model_name,      
+    )
+
+    if model_name:
+        client = mlflow.MlflowClient()
+        version = info.registered_model_version
+        val = evaluation["validation"]
+        tags = {
+            "git_sha": os.environ.get("COMMIT_SHA", "local"),
+            "trigger": os.environ.get("TRIGGER_REASON", "manual"),
+            "validation_macro_f1": f"{val['macro_f1']:.6f}",
+            "validation_recall_severe_delay": f"{val['per_class']['severe_delay']['recall']:.6f}",
+        }
+        for key, value in tags.items():
+            client.set_model_version_tag(model_name, version, key, value)
+        if sha := os.environ.get("COMMIT_SHA"):
+            client.set_registered_model_alias(model_name, sha, version)

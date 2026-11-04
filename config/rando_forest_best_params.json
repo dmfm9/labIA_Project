@@ -1,0 +1,6 @@
+{
+  "min_samples_leaf": 15,
+  "max_features": 0.4971061460667622,
+  "max_samples": 0.32407196478065287,
+  "criterion": "gini"
+}

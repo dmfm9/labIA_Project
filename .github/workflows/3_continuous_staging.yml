@@ -41,7 +41,7 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.event != 'pull_request')
-    runs-on: ${{ fromJSON(vars.RUNNER_TRAIN || '["ubuntu-latest"]') }}
+    runs-on: [self-hosted, vm1-train]
     timeout-minutes: 60
 
     steps:
@@ -57,11 +57,11 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: requirements-ci.txt
+          cache-dependency-path: requirements.txt
 
       # Só o necessário para os testes E2E e para o promote_model.py.
       - name: Instalar dependências de CI
-        run: pip install -r requirements-ci.txt
+        run: pip install -r requirements.txt
 
       - name: Definir nome da imagem
         run: echo "IMAGE=${REGISTRY}/${GITHUB_REPOSITORY,,}/serving" >> "$GITHUB_ENV"

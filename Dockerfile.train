@@ -21,4 +21,4 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 RUN pip install --no-deps .
 
-ENTRYPOINT ["python", "src/train_lightgbm.py"]
+ENTRYPOINT ["python", "src/train.py"]

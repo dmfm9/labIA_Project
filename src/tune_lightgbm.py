@@ -1,7 +1,7 @@
 """Tune LightGBM with Optuna on validation macro-F1 and log every trial to MLflow.
 
 The test split is never read here. Train the final model with the result:
-    python src/train_lightgbm.py --params-file outputs/tuning/best_params.json --sample 0 --evaluate-test
+    python src/train_lightgbm.py --params-file config/lightgbm_best_params.json --sample 0 --evaluate-test
 """
 
 import argparse
@@ -44,7 +44,7 @@ def pruning_callback(trial: optuna.Trial, every: int = 10):
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
-    parser.add_argument("--output", type=Path, default=Path("outputs/tuning/best_params.json"))
+    parser.add_argument("--output", type=Path, default=Path("config/lightgbm_best_params.json"))
     parser.add_argument("--trials", type=int, default=30)
     parser.add_argument("--sample", type=int, default=500_000, help="Training rows per trial; 0 uses all.")
     parser.add_argument("--val-sample", type=int, default=500_000, help="Validation rows per trial; 0 uses all.")
