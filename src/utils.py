@@ -132,7 +132,33 @@ def flat_metrics(split: str, result: dict) -> dict[str, float]:
 def write_report(output_dir: Path, report: dict) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
     (output_dir / "report.json").write_text(json.dumps(report, indent=2, default=float))
-    # ... (restante lógica de escrita de relatório markdown/csv igual à anterior)
+
+    lines = [
+        "# Training report", "",
+        f"- MLflow run: `{report['run_id']}`",
+        f"- Class weight: `{report['params'].get('class_weight')}`, training rows: {report['train_rows']:,}",
+    ]
+    if report.get("best_iteration") is not None:
+        lines.append(f"- Best iteration: {report['best_iteration']}")
+    lines += [f"- Training time: {report['training_seconds']:.0f} s", ""]
+    for split, result in report["evaluation"].items():
+        lines += [
+            f"## {split.capitalize()} ({result['rows']:,} rows)", "",
+            headline(result), "",
+            f"Prediction time: {prediction_time(result)}", "",
+            "| Class | Precision | Recall | F1 | Support |", "| --- | ---: | ---: | ---: | ---: |",
+        ]
+        for name, v in result["per_class"].items():
+            lines.append(f"| {name} | {v['precision']:.3f} | {v['recall']:.3f} | {v['f1']:.3f} | {v['support']:,} |")
+        lines += ["", "Confusion matrix (rows: true, columns: predicted)", "",
+                  "| | " + " | ".join(CLASS_NAMES) + " |", "| --- |" + " ---: |" * len(CLASS_NAMES)]
+        for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
+            lines.append(f"| **{name}** | " + " | ".join(f"{n:,}" for n in row) + " |")
+        lines.append("")
+        pd.DataFrame(result["confusion_matrix"], index=CLASS_NAMES, columns=CLASS_NAMES).to_csv(
+            output_dir / f"confusion_matrix_{split}.csv"
+        )
+    (output_dir / "report.md").write_text("\n".join(lines))
 
 
 def print_summary(evaluation: dict, training_seconds: float) -> None:
@@ -140,6 +166,12 @@ def print_summary(evaluation: dict, training_seconds: float) -> None:
     for split, result in evaluation.items():
         print(f"\n{split.upper()} ({result['rows']:,} rows)  {headline(result)}")
         print(f"  prediction time {prediction_time(result)}")
+        print(f"  {'class':<16}{'precision':>10}{'recall':>10}{'f1':>10}{'support':>12}")
+        for name, v in result["per_class"].items():
+            print(f"  {name:<16}{v['precision']:>10.3f}{v['recall']:>10.3f}{v['f1']:>10.3f}{v['support']:>12,}")
+        print("  confusion matrix (rows: true, columns: predicted)")
+        for name, row in zip(CLASS_NAMES, result["confusion_matrix"]):
+            print(f"  {name:<16}" + "".join(f"{n:>12,}" for n in row))
 
 
 def log_data_manifest(data_dir: Path) -> None:

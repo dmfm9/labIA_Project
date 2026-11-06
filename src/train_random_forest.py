@@ -21,14 +21,6 @@ from utils import (
 DEFAULT_EXPERIMENT = "flight-delay-random-forest"
 
 
-def to_codes(X: pd.DataFrame, categories: dict[str, list[str]]) -> pd.DataFrame:
-    """Scikit-learn forests need numbers: training categories become integer codes, unseen ones NaN."""
-    X = X.copy()
-    for col, cats in categories.items():
-        codes = pd.Categorical(X[col], categories=cats).codes
-        X[col] = np.where(codes < 0, np.nan, codes)
-    return X
-
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 200) -> dict:
     """Defaults; leaf size and row subsampling keep the saved forest to a few hundred MB."""
@@ -44,7 +36,7 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"),
                         help="Reports are written to OUTPUT_DIR/<run id>/.")
-    parser.add_argument("--val-sample", type=int, default=0,
+    parser.add_argument("--sample", type=int, default=0,
                     help="Validation rows to sample; 0 uses all.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
     parser.add_argument("--n-estimators", type=int, default=200)

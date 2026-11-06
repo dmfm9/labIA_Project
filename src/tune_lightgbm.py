@@ -13,7 +13,8 @@ import mlflow
 import optuna
 from sklearn.metrics import f1_score
 
-from train_lightgbm import base_params, experiment_name, fix_categories, load
+from train_lightgbm import base_params
+from utils import experiment_name, fix_categories, load
 
 
 def search_space(trial: optuna.Trial) -> dict:

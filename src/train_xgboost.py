@@ -42,7 +42,7 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"),
                         help="Reports are written to OUTPUT_DIR/<run id>/.")
-    parser.add_argument("--val-sample", type=int, default=0,
+    parser.add_argument("--sample", type=int, default=0,
                     help="Validation rows to sample; 0 uses all.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
     parser.add_argument("--n-estimators", type=int, default=2000)

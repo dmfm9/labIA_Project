@@ -13,8 +13,9 @@ import optuna
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import f1_score
 
-from train_lightgbm import experiment_name, fix_categories, load
+
 from train_random_forest import DEFAULT_EXPERIMENT, base_params, to_codes
+from utils import experiment_name, fix_categories, load
 
 
 def search_space(trial: optuna.Trial) -> dict:
