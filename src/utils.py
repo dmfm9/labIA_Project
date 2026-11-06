@@ -5,7 +5,7 @@ import json
 import os
 import time
 from pathlib import Path
-
+import pyarrow.parquet as pq
 import mlflow
 import numpy as np
 import pandas as pd
@@ -40,9 +40,23 @@ SCALAR_METRICS = (
 
 
 def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
-    frame = pd.read_parquet(data_dir / f"{split}.parquet")
-    if sample:
-        frame = frame.sample(n=min(sample, len(frame)), random_state=42)
+    cols = list(FEATURE_COLUMNS) + [TARGET_COLUMN]
+    pf = pq.ParquetFile(data_dir / f"{split}.parquet")
+    total = pf.metadata.num_rows
+
+    if sample and sample < total:
+        keep = np.sort(np.random.default_rng(42).choice(total, size=sample, replace=False))
+        parts, offset = [], 0
+        for i in range(pf.num_row_groups):
+            n = pf.metadata.row_group(i).num_rows
+            idx = keep[(keep >= offset) & (keep < offset + n)] - offset
+            if len(idx):
+                parts.append(pf.read_row_group(i, columns=cols).take(idx).to_pandas())
+            offset += n
+        frame = pd.concat(parts, ignore_index=True)
+    else:
+        frame = pf.read(columns=cols).to_pandas()
+
     X = build_features(frame.loc[:, list(FEATURE_COLUMNS)])
     y = frame[TARGET_COLUMN].map(CLASS_INDEX)
     return X, y
