@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import time
 from pathlib import Path
 
@@ -58,9 +59,14 @@ def main(argv: list[str] | None = None) -> Path:
     if args.params_file:
         params.update(json.loads(args.params_file.read_text()))
 
+    commit = os.environ.get("COMMIT_SHA", "local")
     mlflow.set_experiment(experiment_name(DEFAULT_EXPERIMENT))
-    with mlflow.start_run() as run:
-        mlflow.set_tag("model_type", "random_forest")
+    with mlflow.start_run(run_name=f"random_forest-{commit[:7]}") as run:
+        mlflow.set_tags({
+            "model_type": "random_forest",
+            "git_sha": commit,
+            "trigger": os.environ.get("TRIGGER_REASON", "manual"),
+        })
         mlflow.log_params({**params, "sample": args.sample, "train_rows": len(X_train)})
         if args.params_file:
             mlflow.log_artifact(str(args.params_file), "params")

@@ -2,6 +2,8 @@
 
 import argparse
 import json
+import os
+import os
 import time
 from pathlib import Path
 
@@ -62,9 +64,14 @@ def main(argv: list[str] | None = None) -> Path:
     if args.params_file:
         params.update(json.loads(args.params_file.read_text()))
 
+    commit = os.environ.get("COMMIT_SHA", "local")
     mlflow.set_experiment(experiment_name(DEFAULT_EXPERIMENT))
-    with mlflow.start_run() as run:
-        mlflow.set_tag("model_type", "xgboost")
+    with mlflow.start_run(run_name=f"xgboost-{commit[:7]}") as run:
+        mlflow.set_tags({
+            "model_type": "xgboost",
+            "git_sha": commit,
+            "trigger": os.environ.get("TRIGGER_REASON", "manual"),
+        })
         mlflow.log_params({**params, "class_weight": args.class_weight, "sample": args.sample,
                            "train_rows": len(X_train)})
         if args.params_file:
