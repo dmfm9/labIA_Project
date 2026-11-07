@@ -13,6 +13,7 @@ from sklearn.ensemble import RandomForestClassifier
 from data.features import build_features
 from data.schema import CLASS_NAMES
 import data.models
+from data.models import to_codes
 from utils import (
     evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
@@ -37,7 +38,9 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"),
                         help="Reports are written to OUTPUT_DIR/<run id>/.")
     parser.add_argument("--sample", type=int, default=0,
-                    help="Validation rows to sample; 0 uses all.")
+                    help="Training rows to sample; 0 uses all.")
+    parser.add_argument("--val-sample", type=int, default=0,
+                        help="Validation rows to sample; 0 uses all.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
     parser.add_argument("--n-estimators", type=int, default=200)
     parser.add_argument("--evaluate-test", action="store_true",

@@ -90,6 +90,7 @@ jobs:
           TRIGGER_REASON: ${{ github.event.workflow_run.display_title || 'manual' }}
         run: |
           docker run --rm \
+            --network host \
             -v "$DATA_DIR":/app/data/processed_v2:ro \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \

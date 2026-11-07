@@ -14,7 +14,8 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import f1_score
 
 
-from train_random_forest import DEFAULT_EXPERIMENT, base_params, to_codes
+from train_random_forest import DEFAULT_EXPERIMENT, base_params
+from data.models import to_codes
 from utils import experiment_name, fix_categories, load
 
 

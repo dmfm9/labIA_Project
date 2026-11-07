@@ -84,8 +84,20 @@ jobs:
             $SERVING_EXTRA_ARGS \
             "$IMAGE:$SHA"
 
-      - name: Aguardar API (health check)
-        run: bash .github/scripts/wait_for_health.sh "http://localhost:$PROD_PORT/health" serving-prod 90
+        - name: Aguardar API (health check)
+        run: |
+          for i in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' serving-prod)
+            echo "[$i] $status"
+            case "$status" in
+              "running healthy") exit 0 ;;
+              "running unhealthy"|exited*|dead*) docker logs --tail 50 serving-prod; exit 1 ;;
+            esac
+            sleep 3
+          done
+          echo "::error::Timeout à espera do contentor ficar healthy"
+          docker logs --tail 50 serving-prod
+          exit 1
 
       - name: Limpar imagens antigas (mais de 7 dias e sem uso)
         if: always()

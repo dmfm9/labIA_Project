@@ -84,6 +84,7 @@ jobs:
         run: |
           docker rm -f serving-staging 2>/dev/null || true
           docker run -d --name serving-staging \
+            --network host \
             -p "$STAGING_PORT":8080 \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
@@ -94,7 +95,19 @@ jobs:
             "$IMAGE:$SHA"
 
       - name: Aguardar API (health check)
-        run: bash .github/scripts/wait_for_health.sh "http://localhost:$STAGING_PORT/health" serving-staging 90
+        run: |
+          for i in $(seq 1 60); do
+            status=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' serving-staging)
+            echo "[$i] $status"
+            case "$status" in
+              "running healthy") exit 0 ;;
+              "running unhealthy"|exited*|dead*) docker logs --tail 50 serving-staging; exit 1 ;;
+            esac
+            sleep 3
+          done
+          echo "::error::Timeout à espera do contentor ficar healthy"
+          docker logs --tail 50 serving-staging
+          exit 1
 
       - name: Testes E2E
         env:

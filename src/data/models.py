@@ -21,6 +21,15 @@ class LightGBMDelayModel(mlflow.pyfunc.PythonModel):
     def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
         return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
     
+def to_codes(X: pd.DataFrame, categories: dict[str, list[str]]) -> pd.DataFrame:
+        """Scikit-learn forests need numbers: training categories become integer codes, unseen ones NaN."""
+        X = X.copy()
+        for col, cats in categories.items():
+            codes = pd.Categorical(X[col], categories=cats).codes
+            X[col] = np.where(codes < 0, np.nan, codes)
+        return X
+    
+    
 class RandomForestDelayModel(mlflow.pyfunc.PythonModel):
     """Raw BTS records in, delay classes out: the same feature code at train and serve time."""
     
@@ -29,15 +38,6 @@ class RandomForestDelayModel(mlflow.pyfunc.PythonModel):
         self.forest = forest
         self.categories = categories  # learned from training records only
         
-    def to_codes(X: pd.DataFrame, categories: dict[str, list[str]]) -> pd.DataFrame:
-        """Scikit-learn forests need numbers: training categories become integer codes, unseen ones NaN."""
-        X = X.copy()
-        for col, cats in categories.items():
-            codes = pd.Categorical(X[col], categories=cats).codes
-            X[col] = np.where(codes < 0, np.nan, codes)
-        return X
-    
-
     def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
         return self.forest.predict_proba(self.to_codes(build_features(model_input), self.categories))
 
