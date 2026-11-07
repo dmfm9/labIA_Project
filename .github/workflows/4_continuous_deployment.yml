@@ -84,7 +84,7 @@ jobs:
             $SERVING_EXTRA_ARGS \
             "$IMAGE:$SHA"
 
-        - name: Aguardar API (health check)
+      - name: Aguardar API (health check)
         run: |
           for i in $(seq 1 60); do
             status=$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' serving-prod)
