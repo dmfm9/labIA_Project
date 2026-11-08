@@ -2,7 +2,7 @@
 
 import pytest
 
-from src.serving.app import create_app
+from serving.app import create_app
 
 
 def flight(**changes):
