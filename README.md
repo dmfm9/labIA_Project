@@ -10,6 +10,12 @@ This project prepares the 2022 and 2023 BTS flight records for arrival-delay cla
 | `src/data/schema.py` | Define columns, types, aliases, and input validation |
 | `src/data/features.py` | Build calendar and scheduled-time features for training and prediction |
 | `src/data/quality.py` | Find possible duplicate flights for review |
+| `src/train.py` | Select the LightGBM, XGBoost, or random-forest trainer |
+| `src/train_*.py` | Train a model, evaluate it, log it to MLflow, and write a report |
+| `src/tune_*.py` | Tune each model family with Optuna |
+| `src/serving/app.py` | Flask API for health checks and batch classification |
+| `model-promotion/promote_model.py` | Apply MLflow aliases and production quality gates |
+| `.github/workflows/` | CI, training, staging, and production deployment workflows |
 | `tests/` | Check cleaning, splits, saved outputs, and prediction inputs using small synthetic datasets |
 | `dataset/` | Local BTS downloads, ignored by Git |
 | `data/` | Prepared datasets and reports, ignored by Git |
@@ -72,7 +78,8 @@ The cleaner keeps flights with `Cancelled = 0`, `Diverted = 0`, a finite numeric
 | At least 15 and below 60 | `moderate_delay` |
 | At least 60 | `severe_delay` |
 
-The default split uses `FlightDate`:
+The default split uses `FlightDate`. The counts below are from the current
+2022-2023 prepared-data snapshot;
 
 | Split | Inclusive date range | Prepared records |
 | --- | --- | ---: |
@@ -130,10 +137,15 @@ X = build_features(X_raw)
 
 ## Training
 
-`src/train_lightgbm.py` trains a LightGBM classifier on the prepared splits, logs parameters, metrics, and the model to MLflow, and writes a results report.
+`src/train.py` is the CI/CD entry point and selects one of the three trainers.
+The individual trainers train on the prepared splits, log parameters, metrics,
+and a raw-input MLflow model, and write a results report. All trainers expose
+the same data, sampling, class-weight, and evaluation options.
 
-```bash
-.venv/bin/python src/train_lightgbm.py --class-weight balanced
+```powershell
+python src\train.py --model lightgbm --class-weight balanced
+# Or call a trainer directly:
+python src\train_lightgbm.py --class-weight balanced
 ```
 
 | Option | Default | Meaning |
@@ -151,15 +163,34 @@ Besides accuracy, balanced accuracy, macro-F1, and per-class precision/recall/F1
 
 The logged model is an MLflow pyfunc that takes raw records with canonical field names, applies `build_features` and the training airline/airport categories, and returns `on_time`, `moderate_delay`, or `severe_delay`. Unseen codes are treated as missing. Callers receiving BTS aliases such as `FL_DATE` normalize them first with `prepare_inference_features`.
 
-`MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`) and `MLFLOW_EXPERIMENT_NAME` the experiment (default `flight-delay-lightgbm`).
+`MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`) and
+`MLFLOW_EXPERIMENT_NAME` the experiment (default depends on the trainer:
+`flight-delay-lightgbm`, `flight-delay-xgboost`, or
+`flight-delay-random-forest`). When `COMMIT_SHA` is set, training also requires
+`MLFLOW_MODEL_NAME` and registers the model with the commit SHA as an alias.
 
 ### Hyperparameter tuning
 
 `src/tune_lightgbm.py` runs an Optuna study (TPE sampler, seed 42) that maximizes validation macro-F1. Each trial keeps early stopping on validation log-loss, and a median pruner stops trials whose log-loss lags earlier trials. The test split is never read.
 
+```powershell
+python src\tune_lightgbm.py --trials 30
+python src\train_lightgbm.py --params-file config\lightgbm_best_params.json --sample 0 --evaluate-test
+```
+
+To run these commands without activating the virtual environment, invoke its
+Python executable directly:
+
+```powershell
+# Windows PowerShell
+.\.venv\Scripts\python.exe src\tune_lightgbm.py --trials 30
+.\.venv\Scripts\python.exe src\train_lightgbm.py --params-file config\lightgbm_best_params.json --sample 0 --evaluate-test
+```
+
 ```bash
+# Linux/macOS
 .venv/bin/python src/tune_lightgbm.py --trials 30
-.venv/bin/python src/train_lightgbm.py --params-file outputs/tuning/best_params.json --sample 0 --evaluate-test
+.venv/bin/python src/train_lightgbm.py --params-file config/lightgbm_best_params.json --sample 0 --evaluate-test
 ```
 
 | Parameter | Range |
@@ -170,7 +201,7 @@ The logged model is an MLflow pyfunc that takes raw records with canonical field
 | `colsample_bytree`, `subsample` | 0.6–1.0 |
 | `reg_lambda` | 0.001–10, log scale |
 
-Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/`.
+Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial. The best parameters and trial CSV are written to the path selected by `--output` (under `config/` by default).
 
 ### XGBoost and random forest
 
@@ -179,12 +210,12 @@ Trials sample 500,000 training and 500,000 validation rows by default (`--sample
 - **XGBoost** uses native categorical splits (`tree_method="hist"`) and early stopping on validation log-loss, like LightGBM. It has no `class_weight` option, so `--class-weight balanced` passes balanced per-row sample weights instead.
 - **Random forest** (scikit-learn) encodes airline and airports as integer codes of the training categories; unseen codes become missing. It has no early stopping, so `--n-estimators` (default `200`) is the final tree count. A minimum leaf of 100 rows and 50% row subsampling per tree keep the saved model to a few hundred MB.
 
-```bash
-.venv/bin/python src/tune_xgboost.py --trials 30
-.venv/bin/python src/train_xgboost.py --params-file outputs/tuning/xgboost/best_params.json --sample 0 --evaluate-test
+```powershell
+python src\tune_xgboost.py --trials 30
+python src\train_xgboost.py --params-file config\xgboost_best_params.json --sample 0 --evaluate-test
 
-.venv/bin/python src/tune_random_forest.py --trials 20
-.venv/bin/python src/train_random_forest.py --params-file outputs/tuning/random_forest/best_params.json --evaluate-test
+python src\tune_random_forest.py --trials 20
+python src\train_random_forest.py --params-file config\rando_forest_best_params.json --evaluate-test
 ```
 
 | Model | Tuned parameters |
@@ -192,7 +223,7 @@ Trials sample 500,000 training and 500,000 validation rows by default (`--sample
 | XGBoost | `max_depth` 4–12, `learning_rate` 0.05–0.3 (log), `min_child_weight` 1–100 (log), `colsample_bytree` and `subsample` 0.6–1.0, `reg_lambda` 0.001–10 (log) |
 | Random forest | `min_samples_leaf` 10–500 (log), `max_features` 0.2–0.8, `max_samples` 0.3–1.0, `criterion` gini or entropy |
 
-XGBoost trials use the same median pruner on validation log-loss as LightGBM. Random forest trials have no boosting rounds to report, so they always run to completion with 100 trees each (`--n-estimators`). Results go to `outputs/tuning/<model>/`.
+XGBoost trials use the same median pruner on validation log-loss as LightGBM. Random forest trials have no boosting rounds to report, so they always run to completion with 100 trees each (`--n-estimators`). Each tuning script writes its results to the path selected by `--output` (under `config/` by default).
 
 ### Training in Docker
 
@@ -218,8 +249,11 @@ The API tests use a fake model, so they do not require `MODEL_URI`.
 To use a trained MLflow model, set `MODEL_URI` before starting the server:
 
 ```powershell
-$env:MODEL_URI = "models:/flight-delay/Production"
+$env:MODEL_URI = "models:/flight-delay-model@production"
 # Or: $env:MODEL_URI = "runs:/<RUN_ID>/model"
+# Alternatively configure the registry model and alias:
+# $env:MLFLOW_MODEL_NAME = "flight-delay-model"
+# $env:MODEL_ALIAS = "production"
 ```
 
 Start the API locally with:
@@ -315,14 +349,17 @@ Other responses are:
 Start Docker Desktop, then build and run the image:
 
 ```powershell
-docker build -f serving\Dockerfile.flask -t flight-delay-serving .
+docker build -f src\serving\Dockerfile.flask -t flight-delay-serving .
 
-docker run --rm -p 5000:5000 `
-  -e MODEL_URI="models:/flight-delay/Production" `
+docker run --rm -p 5000:8080 `
+  -e MLFLOW_TRACKING_URI="http://<mlflow-host>:5000" `
+  -e MLFLOW_MODEL_NAME="flight-delay-model" `
+  -e MODEL_ALIAS="production" `
   flight-delay-serving
 ```
 
-Use the same `/health` and `/classify` requests above to test the container.
+Set the MLflow authentication variables as needed by the tracking server. Use
+the same `/health` and `/classify` requests above to test the container.
 
 ## Data validation
 
@@ -334,3 +371,25 @@ python src\prepare_data.py --check-only --output-dir data/processed_v2 --verify-
 Validation requires both reports and checks schemas, values, split membership, class coverage, row counts, and output SHA-256 hashes. `--verify-sources` also checks raw files. Omitted dates use saved settings; explicit dates must match them. Schema versions 1.0 and 2.0 are supported.
 
 Tests use synthetic data and cover cleaning, split boundaries, reproducibility, integrity checks, aliases, future dates, and training/inference feature consistency.
+
+## CI/CD and model promotion
+
+The four GitHub Actions workflows run in order:
+
+1. **Continuous Integration** runs tests and builds the training and serving
+   images. Pull requests build images without publishing them; pushes to
+   `main` publish immutable commit-tagged images.
+2. **Continuous Delivery** trains on the configured self-hosted training
+   runner and registers the candidate model in MLflow under its commit SHA.
+3. **Continuous Staging** runs the serving image and end-to-end tests, then
+   promotes the candidate to the `staging` alias and performs a quality-gate
+   check against `production`.
+4. **Continuous Deployment** deploys the validated image, verifies its health,
+   then moves the MLflow `production` alias. If deployment fails, the previous
+   serving container is restored.
+
+Delivery, staging, and deployment require repository variables and secrets for
+the MLflow server, model name, data directory, registry, and self-hosted
+runner labels. They cannot run end to end from a fresh local checkout without
+that infrastructure. `model-promotion/promote_model.py` also supports
+`CHECK_ONLY=true` and `ROLLBACK=true` for controlled promotion operations.
