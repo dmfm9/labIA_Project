@@ -66,7 +66,7 @@ jobs:
       - name: Descarregar imagem validada
         run: docker pull "$IMAGE:$SHA"
 
-            - name: Substituir contentor de produção (guarda o anterior)
+      - name: Substituir contentor de produção (guarda o anterior)
         id: swap
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
