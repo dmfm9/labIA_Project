@@ -123,21 +123,27 @@ jobs:
           TO_ALIAS: staging
         run: python model-promotion/promote_model.py
 
-      # promote_model.py aplica o gate sempre que TO_ALIAS=production e sai com erro se o candidato for pior.
-      - name: Quality gate e promoção staging -> production
+      # A verifica: o alias "production" é movido pelo workflow 4, depois de o deploy provar que funciona.
+      - name: Quality gate (CHECK_ONLY, não move o alias)
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
           FROM_ALIAS: staging
           TO_ALIAS: production
+          CHECK_ONLY: "true"
+          GATE_TOLERANCE: ${{ vars.GATE_TOLERANCE }}
+          GATE_LOGLOSS_TOLERANCE: ${{ vars.GATE_LOGLOSS_TOLERANCE }}
+          GATE_MIN_MACRO_F1: ${{ vars.GATE_MIN_MACRO_F1 }}
+          GATE_MAX_LATENCY_RATIO: ${{ vars.GATE_MAX_LATENCY_RATIO }}
+          GATE_MAX_MODEL_MB: ${{ vars.GATE_MAX_MODEL_MB }}
+          GATE_REQUIRE_COMPARABLE: ${{ vars.GATE_REQUIRE_COMPARABLE }}
+          RESET_REFERENCE: ${{ vars.RESET_REFERENCE }}
         run: python model-promotion/promote_model.py
 
-      - name: Publicar tags de imagem staging e production
+      - name: Publicar tag de imagem staging
         run: |
-          for tag in staging production; do
-            docker tag "$IMAGE:$SHA" "$IMAGE:$tag"
-            docker push "$IMAGE:$tag"
-          done
+          docker tag "$IMAGE:$SHA" "$IMAGE:staging"
+          docker push "$IMAGE:staging"
 
       - name: Logs do serving (diagnóstico)
         if: failure()

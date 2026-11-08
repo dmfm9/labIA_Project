@@ -99,7 +99,7 @@ def main(argv: list[str] | None = None) -> Path:
         pruned = sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials)
         mlflow.log_metrics({"best_val_macro_f1": study.best_value, "pruned_trials": pruned})
         mlflow.log_artifact(str(args.output))
-        trials_csv = args.output.with_name("trials.csv")
+        trials_csv = args.output.with_name(args.output.stem.replace("_best_params", "") + "_trials.csv")
         study.trials_dataframe().to_csv(trials_csv, index=False)
         mlflow.log_artifact(str(trials_csv))
 

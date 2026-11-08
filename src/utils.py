@@ -9,6 +9,8 @@ import pyarrow.parquet as pq
 import mlflow
 import numpy as np
 import pandas as pd
+import tempfile
+import joblib
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, log_loss,
     precision_recall_fscore_support, roc_auc_score,
@@ -187,6 +189,12 @@ def evaluate_raw_test(python_model, data_dir: Path) -> dict:
         test[TARGET_COLUMN].map(CLASS_INDEX), python_model.predict_proba, test.loc[:, list(FEATURE_COLUMNS)],
     )
 
+def model_size_mb(python_model) -> float:
+    """Tamanho aproximado do modelo serializado, escrito em disco (não duplica a RAM)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "model.joblib"
+        joblib.dump(python_model, path)
+        return path.stat().st_size / 1e6
 
 def log_and_register(python_model, data_dir: Path, evaluation: dict) -> None:
     """Função única universal para registar o modelo no MLflow Registry, aplicar tags e aliases."""
@@ -198,6 +206,10 @@ def log_and_register(python_model, data_dir: Path, evaluation: dict) -> None:
     example = pd.read_parquet(data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
     example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
 
+    # O gate usa estes valores para garantir comparações justas e limitar o custo do modelo.
+    mlflow.log_metric("model_size_mb", model_size_mb(python_model))
+    mlflow.log_param("val_rows", evaluation["validation"]["rows"])
+    
     info = mlflow.pyfunc.log_model(
         name="model",
         python_model=python_model,
@@ -214,6 +226,7 @@ def log_and_register(python_model, data_dir: Path, evaluation: dict) -> None:
         tags = {
             "git_sha": os.environ.get("COMMIT_SHA", "local"),
             "trigger": os.environ.get("TRIGGER_REASON", "manual"),
+            "val_rows": str(val["rows"]),
             "validation_macro_f1": f"{val['macro_f1']:.6f}",
             "validation_recall_severe_delay": f"{val['per_class']['severe_delay']['recall']:.6f}",
         }

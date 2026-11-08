@@ -32,18 +32,16 @@ def to_codes(X: pd.DataFrame, categories: dict[str, list[str]]) -> pd.DataFrame:
     
 class RandomForestDelayModel(mlflow.pyfunc.PythonModel):
     """Raw BTS records in, delay classes out: the same feature code at train and serve time."""
-    
 
     def __init__(self, forest: RandomForestClassifier, categories: dict[str, list[str]]):
         self.forest = forest
         self.categories = categories  # learned from training records only
         
     def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        return self.forest.predict_proba(self.to_codes(build_features(model_input), self.categories))
+        return self.forest.predict_proba(to_codes(build_features(model_input), self.categories))
 
     def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
-        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]  
-    
+        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]    
     
 class XGBDelayModel(mlflow.pyfunc.PythonModel):
     """Raw BTS records in, delay classes out: the same feature code at train and serve time."""

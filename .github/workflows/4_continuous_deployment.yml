@@ -66,13 +66,18 @@ jobs:
       - name: Descarregar imagem validada
         run: docker pull "$IMAGE:$SHA"
 
-      - name: Substituir contentor de produção
+            - name: Substituir contentor de produção (guarda o anterior)
+        id: swap
         env:
           MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
           MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
-          MODEL_ALIAS: production
+          MODEL_ALIAS: ${{ env.SHA }}          
         run: |
-          docker rm -f serving-prod 2>/dev/null || true
+          docker rm -f serving-prod-old 2>/dev/null || true
+          if docker inspect serving-prod >/dev/null 2>&1; then
+            docker stop serving-prod
+            docker rename serving-prod serving-prod-old
+          fi
           docker run -d --name serving-prod \
             --restart unless-stopped \
             -p "$PROD_PORT":8080 \
@@ -98,6 +103,49 @@ jobs:
           echo "::error::Timeout à espera do contentor ficar healthy"
           docker logs --tail 50 serving-prod
           exit 1
+
+      # Só chega aqui se o deploy está saudável: production = o que está confirmado a correr.
+      - name: Promover <sha> -> production
+        env:
+          MLFLOW_TRACKING_USERNAME: ${{ secrets.MLFLOW_USERNAME }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.MLFLOW_PASSWORD }}
+          FROM_ALIAS: ${{ env.SHA }}
+          TO_ALIAS: production
+          GATE_TOLERANCE: ${{ vars.GATE_TOLERANCE }}
+          GATE_LOGLOSS_TOLERANCE: ${{ vars.GATE_LOGLOSS_TOLERANCE }}
+          GATE_MIN_MACRO_F1: ${{ vars.GATE_MIN_MACRO_F1 }}
+          GATE_MAX_LATENCY_RATIO: ${{ vars.GATE_MAX_LATENCY_RATIO }}
+          GATE_MAX_MODEL_MB: ${{ vars.GATE_MAX_MODEL_MB }}
+          GATE_REQUIRE_COMPARABLE: ${{ vars.GATE_REQUIRE_COMPARABLE }}
+          RESET_REFERENCE: ${{ vars.RESET_REFERENCE }}
+        run: |
+          docker run --rm \
+            -e MLFLOW_TRACKING_URI -e MLFLOW_TRACKING_USERNAME -e MLFLOW_TRACKING_PASSWORD \
+            -e MLFLOW_MODEL_NAME -e FROM_ALIAS -e TO_ALIAS \
+            -e GITHUB_ACTOR -e GITHUB_RUN_ID -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
+            -e GATE_TOLERANCE -e GATE_LOGLOSS_TOLERANCE -e GATE_MIN_MACRO_F1 \
+            -e GATE_MAX_LATENCY_RATIO -e GATE_MAX_MODEL_MB -e GATE_REQUIRE_COMPARABLE \
+            -e RESET_REFERENCE \
+            -v "$PWD/model-promotion:/promo:ro" \
+            "$IMAGE:$SHA" python /promo/promote_model.py
+
+      - name: Remover contentor anterior
+        if: success()
+        run: docker rm -f serving-prod-old 2>/dev/null || true
+
+      # Se a troca começou e algo falhou, volta ao contentor anterior.
+      - name: Repor contentor anterior (deploy falhou)
+        if: failure() && steps.swap.outcome != 'skipped'
+        run: |
+          docker logs --tail 30 serving-prod 2>&1 || true
+          docker rm -f serving-prod 2>/dev/null || true
+          if docker inspect serving-prod-old >/dev/null 2>&1; then
+            docker rename serving-prod-old serving-prod
+            docker start serving-prod
+            echo "::warning::Deploy falhou; contentor anterior reposto."
+          else
+            echo "::warning::Não havia contentor anterior para repor."
+          fi
 
       - name: Limpar imagens antigas (mais de 7 dias e sem uso)
         if: always()
