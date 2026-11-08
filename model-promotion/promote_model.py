@@ -188,7 +188,7 @@ def check_gate(
         if not ok:
             failures.append(SIZE_METRIC)
 
-        current = current_production(client, name)
+    current = current_production(client, name)
     if current is None or reset_reference:
         if new["validation_macro_f1"] < cfg.min_macro_f1:
             motivo = "Sem modelo em produção" if current is None else "Referência reposta"

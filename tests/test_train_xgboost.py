@@ -43,7 +43,7 @@ def test_one_command_trains_reports_and_saves_a_raw_input_model(processed_dir, t
 def test_tuned_parameters_feed_the_training_command(processed_dir, tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", (tmp_path / "mlruns").as_uri())
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "test-tuning")
-    params_file = tmp_path / "best_params.json"
+    params_file = tmp_path / "xgboost_best_params.json"
 
     tune_main([
         "--data-dir", str(processed_dir), "--output", str(params_file),
@@ -52,7 +52,7 @@ def test_tuned_parameters_feed_the_training_command(processed_dir, tmp_path, mon
 
     best = json.loads(params_file.read_text())
     assert {"max_depth", "learning_rate", "min_child_weight", "reg_lambda"} <= set(best)
-    assert (tmp_path / "trials.csv").exists()
+    assert (tmp_path / "xgboost_trials.csv").exists()
 
     output_dir = main([
         "--data-dir", str(processed_dir), "--output-dir", str(tmp_path / "outputs"),
