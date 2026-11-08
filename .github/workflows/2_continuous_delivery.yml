@@ -57,6 +57,12 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      - name: Libertar espaço no runner
+        run: |
+          docker container prune -f
+          docker image prune -af
+          docker builder prune -af
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
