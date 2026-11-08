@@ -44,10 +44,8 @@ jobs:
           pip install --no-deps -e .
 
       - name: Testes unitários e de integração
-        # env:
-        #   PYTHONPATH: .
-        # run: pytest -q --ignore=tests/test_e2e.py
-        run: echo "Testes ignorados temporariamente"
+        # Os testes E2E precisam do contentor de serving e correm no workflow 3.
+        run: pytest -q --ignore=tests/test_e2e.py
 
   build:
     name: Build ${{ matrix.image }}

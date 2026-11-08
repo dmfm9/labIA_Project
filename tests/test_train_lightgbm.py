@@ -9,7 +9,8 @@ import pandas as pd
 
 from conftest import synthetic_split
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS
-from train_lightgbm import evaluate, main
+from train_lightgbm import main
+from utils import evaluate
 from tune_lightgbm import main as tune_main
 
 
