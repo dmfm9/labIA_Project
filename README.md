@@ -129,7 +129,7 @@ The logged model is an MLflow pyfunc that takes raw records with canonical field
 
 ```bash
 .venv/bin/python src/tune_lightgbm.py --trials 30
-.venv/bin/python src/train_lightgbm.py --params-file outputs/tuning/best_params.json --sample 0 --evaluate-test
+.venv/bin/python src/train_lightgbm.py --params-file outputs/tuning/lightgbm/best_params.json --sample 0 --evaluate-test
 ```
 
 | Parameter | Range |
@@ -140,7 +140,7 @@ The logged model is an MLflow pyfunc that takes raw records with canonical field
 | `colsample_bytree`, `subsample` | 0.6–1.0 |
 | `reg_lambda` | 0.001–10, log scale |
 
-Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/`.
+Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/lightgbm/`.
 
 ### XGBoost and random forest
 
