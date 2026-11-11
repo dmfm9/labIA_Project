@@ -1,0 +1,4 @@
+[core]
+    remote = vm1
+['remote "vm1"']
+    url = /srv/dvc-store
