@@ -3,6 +3,7 @@ run-name: "${{ github.workflow }} · ${{ github.event.workflow_run.display_title
 
 # Treina o modelo dentro da imagem training:<sha>, regista-o no MLflow e
 # atribui-lhe o alias <sha>. A validação (E2E + gate) é feita no workflow 3.
+# Os dados preparados vêm do DVC: o dvc.lock deste commit indica a versão exata.
 
 on:
   workflow_run:
@@ -28,9 +29,9 @@ env:
   REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
   SHA: ${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
-  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME || 'flight-delay-lightgbm' }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME || 'flight-delay-classifier' }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME || 'flight-delay-model' }}
-  DATA_DIR: ${{ vars.DATA_DIR }}       # pasta no runner com train/validation/test.parquet
+  DVC_REMOTE_PATH: ${{ vars.DVC_REMOTE_PATH }}     
   TRAIN_ARGS: ${{ vars.TRAIN_ARGS }}   # ex: --sample 0 --params-file config/best_params.json
 
 jobs:
@@ -41,7 +42,8 @@ jobs:
       (github.event.workflow_run.conclusion == 'success' &&
        github.event.workflow_run.head_branch == 'main' &&
        github.event.workflow_run.event != 'pull_request')
-    # Runner na rede do DEI (alcança o MLflow e tem os dados). Definir a variável RUNNER_TRAIN.
+
+    # Runner na rede do DEI (alcança o MLflow e o remote D
     runs-on: [self-hosted, vm1-train]
     timeout-minutes: 240
 
@@ -49,7 +51,7 @@ jobs:
       - name: Verificar configuração
         run: |
           ok=1
-          for v in MLFLOW_TRACKING_URI DATA_DIR; do
+          for v in MLFLOW_TRACKING_URI DVC_REMOTE_PATH; do
             if [ -z "${!v}" ]; then
               echo "::error::Variável '$v' não definida (Settings > Secrets and variables > Actions > Variables)"
               ok=0
@@ -67,10 +69,23 @@ jobs:
         with:
           ref: ${{ env.SHA }}
 
-      - name: Verificar dados no runner
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      # O checkout apaga ficheiros ignorados (data/, .dvc/config.local), por isso a configuração
+      # local do DVC é refeita em cada execução. A cache fica fora do workspace e sobrevive.
+      - name: Obter dados com DVC
+        env:
+          DVC_NO_ANALYTICS: "1"
         run: |
+          test -f dvc.lock || { echo "::error::dvc.lock não existe neste commit (corre 'dvc repro' e faz commit)"; exit 1; }
+          pip install "dvc>=3,<4"
+          dvc remote modify --local storage url "$DVC_REMOTE_PATH"
+          dvc cache dir --local "$HOME/.cache/flight-dvc"
+          dvc pull data/processed_v2
           for f in train validation; do
-            test -f "$DATA_DIR/$f.parquet" || { echo "::error::Falta $DATA_DIR/$f.parquet no runner"; exit 1; }
+            test -f "data/processed_v2/$f.parquet" || { echo "::error::Falta data/processed_v2/$f.parquet depois do dvc pull"; exit 1; }
           done
 
       - name: Definir nome da imagem
@@ -97,7 +112,7 @@ jobs:
         run: |
           docker run --rm \
             --network host \
-            -v "$DATA_DIR":/app/data/processed_v2:ro \
+            -v "$PWD/data/processed_v2":/app/data/processed_v2:ro \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \

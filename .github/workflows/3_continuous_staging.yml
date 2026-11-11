@@ -29,7 +29,7 @@ env:
   REGISTRY: ${{ vars.REGISTRY || 'ghcr.io' }}
   SHA: ${{ inputs.sha || github.event.workflow_run.head_sha || github.sha }}
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
-  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME || 'flight-delay-lightgbm' }}
+  MLFLOW_EXPERIMENT_NAME: ${{ vars.MLFLOW_EXPERIMENT_NAME || 'flight-delay-classifier' }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME || 'flight-delay-model' }}
   STAGING_PORT: ${{ vars.STAGING_PORT || '8080' }}
   SERVING_EXTRA_ARGS: ${{ vars.SERVING_EXTRA_ARGS }}   # ex: -e LOG_LEVEL=debug

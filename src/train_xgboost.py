@@ -13,17 +13,11 @@ import pandas as pd
 import xgboost as xgb
 from sklearn.utils.class_weight import compute_sample_weight
 
-from data.features import build_features
-from data.schema import CLASS_NAMES
 import data.models
 from utils import (
-    evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
+    DEFAULT_EXPERIMENT, evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
 )
-
-
-DEFAULT_EXPERIMENT = "flight-delay-xgboost"
-
 
 def base_params(n_estimators: int = 2000) -> dict:
     """Defaults; early stopping on validation picks the actual number of trees."""

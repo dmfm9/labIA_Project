@@ -16,19 +16,11 @@ from sklearn.metrics import (
     precision_recall_fscore_support, roc_auc_score,
 )
 
-from mlflow.models import ModelSignature
-from mlflow.types import ColSpec, Schema
-
-from data.features import build_features
-from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
 import data.models
 from utils import (
-    evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
+    DEFAULT_EXPERIMENT,evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
 )
-
-DEFAULT_EXPERIMENT = "flight-delay-lightgbm"
-
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dict:
     """Defaults; early stopping on validation picks the actual number of trees."""

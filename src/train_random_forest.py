@@ -11,17 +11,12 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 
-from data.features import build_features
-from data.schema import CLASS_NAMES
 import data.models
 from data.models import to_codes
 from utils import (
-    evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
+    DEFAULT_EXPERIMENT, evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
     log_and_register, print_summary, timed_evaluation, write_report,
 )
-
-DEFAULT_EXPERIMENT = "flight-delay-random-forest"
-
 
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 200) -> dict:

@@ -86,6 +86,7 @@ def main(argv: list[str] | None = None) -> Path:
 
     mlflow.set_experiment(experiment_name())
     with mlflow.start_run(run_name=f"optuna-{args.trials}-trials"):
+        mlflow.set_tag("model_type", "lightgbm")
         mlflow.log_params({
             "trials": args.trials, "sample": args.sample, "val_sample": args.val_sample,
             "class_weight": args.class_weight, "sampler": "TPE(seed=42)", "pruner": "Median(5, 50)",

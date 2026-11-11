@@ -1,8 +1,6 @@
 # Downloaded source data and generated datasets
 /2022/
 /2023/
-/dataset/
-/data/
 *.parquet
 
 # MLflow runs and training reports

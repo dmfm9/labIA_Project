@@ -1,0 +1,9 @@
+# Parâmetros da preparação de dados (lidos pelo dvc.yaml).
+# Mudar um valor aqui faz o `dvc repro` voltar a gerar os dados.
+prepare:
+  data_start: "2022-01-01"        # inclusivo
+  data_end: "2024-01-01"          # exclusivo
+  validation_start: "2023-07-01"
+  test_start: "2023-10-01"
+  min_class_count: 1
+  class_shift_threshold: 0.05

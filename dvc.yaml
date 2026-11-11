@@ -1,0 +1,32 @@
+# Pipeline de dados versionado com DVC.
+# Reproduzir: dvc repro        Guardar no remote: dvc push        Obter: dvc pull
+stages:
+  prepare:
+    cmd: >-
+      python src/prepare_data.py
+      --input-dir dataset
+      --output-dir data/processed_v2
+      --data-start ${prepare.data_start}
+      --data-end ${prepare.data_end}
+      --validation-start ${prepare.validation_start}
+      --test-start ${prepare.test_start}
+      --min-class-count ${prepare.min_class_count}
+      --class-shift-threshold ${prepare.class_shift_threshold}
+    deps:
+      - dataset
+      # Os mesmos ficheiros de código que o manifest.json já regista em code_sha256.
+      - src/prepare_data.py
+      - src/data/schema.py
+      - src/data/features.py
+      - src/data/quality.py
+    params:
+      - prepare.data_start
+      - prepare.data_end
+      - prepare.validation_start
+      - prepare.test_start
+      - prepare.min_class_count
+      - prepare.class_shift_threshold
+    outs:
+      # train/validation/test.parquet, manifest.json e quality_report.json.
+      # O DVC apaga esta pasta antes de correr, o que o prepare_data.py exige (pasta nova).
+      - data/processed_v2
