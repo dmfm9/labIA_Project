@@ -13,8 +13,8 @@ import optuna
 import xgboost as xgb
 from sklearn.metrics import f1_score
 
-from utils import experiment_name, fix_categories, load
-from train_xgboost import DEFAULT_EXPERIMENT, base_params, sample_weights
+from train_xgboost import base_params, sample_weights
+from utils import DEFAULT_EXPERIMENT, DEFAULT_FEATURE_SET, experiment_name, log_feature_set, prepare_training_data
 
 
 def search_space(trial: optuna.Trial) -> dict:
@@ -49,6 +49,7 @@ class PruningCallback(xgb.callback.TrainingCallback):
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
+    parser.add_argument("--feature-set", type=Path, default=DEFAULT_FEATURE_SET)
     parser.add_argument("--output", type=Path, default=Path("config/xgboost_best_params.json"))
     parser.add_argument("--trials", type=int, default=30)
     parser.add_argument("--sample", type=int, default=500_000, help="Training rows per trial; 0 uses all.")
@@ -57,9 +58,8 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--n-estimators", type=int, default=800, help="Upper bound on trees per trial.")
     args = parser.parse_args(argv)
 
-    X_train, y_train = load("train", args.data_dir, args.sample)
-    X_val, y_val = load("validation", args.data_dir, args.val_sample)
-    fix_categories(X_train, X_val)
+    prepared = prepare_training_data(args.data_dir, args.sample, args.val_sample, args.feature_set)
+    X_train, y_train, X_val, y_val = prepared.X_train, prepared.y_train, prepared.X_val, prepared.y_val
     weights = sample_weights(y_train, args.class_weight)
 
     def objective(trial: optuna.Trial) -> float:
@@ -93,6 +93,7 @@ def main(argv: list[str] | None = None) -> Path:
             "trials": args.trials, "sample": args.sample, "val_sample": args.val_sample,
             "class_weight": args.class_weight, "sampler": "TPE(seed=42)", "pruner": "Median(5, 50)",
         })
+        log_feature_set(prepared.engineer, X_train.columns)
         study.optimize(objective, n_trials=args.trials)
 
         best = study.best_params

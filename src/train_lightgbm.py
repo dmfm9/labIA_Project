@@ -1,7 +1,6 @@
 """Train a LightGBM delay-severity classifier, log it to MLflow and write a results report."""
 
 import argparse
-import hashlib
 import json
 import os
 import time
@@ -9,18 +8,13 @@ from pathlib import Path
 
 import lightgbm as lgb
 import mlflow
-import numpy as np
-import pandas as pd
-from sklearn.metrics import (
-    accuracy_score, balanced_accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, log_loss,
-    precision_recall_fscore_support, roc_auc_score,
+
+from data.models import LightGBMDelayModel
+from utils import (
+    DEFAULT_EXPERIMENT, DEFAULT_FEATURE_SET, evaluate_raw_test, experiment_name, flat_metrics, log_and_register,
+    log_data_manifest, log_feature_set, prepare_training_data, print_summary, timed_evaluation, write_report,
 )
 
-import data.models
-from utils import (
-    DEFAULT_EXPERIMENT,evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
-    log_and_register, print_summary, timed_evaluation, write_report,
-)
 
 def base_params(class_weight: str = "balanced", n_estimators: int = 2000) -> dict:
     """Defaults; early stopping on validation picks the actual number of trees."""
@@ -36,6 +30,8 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"),
                         help="Reports are written to OUTPUT_DIR/<run id>/.")
+    parser.add_argument("--feature-set", type=Path, default=DEFAULT_FEATURE_SET,
+                        help="JSON listing the feature blocks, e.g. config/feature_set.json.")
     parser.add_argument("--sample", type=int, default=1_000_000,
                         help="Training rows to sample; 0 uses all.")
     parser.add_argument("--val-sample", type=int, default=0,
@@ -51,9 +47,8 @@ def main(argv: list[str] | None = None) -> Path:
     if os.environ.get("COMMIT_SHA") and not os.environ.get("MLFLOW_MODEL_NAME"):
         raise SystemExit("COMMIT_SHA is set but MLFLOW_MODEL_NAME is not.")
 
-    X_train, y_train = load("train", args.data_dir, args.sample)
-    X_val, y_val = load("validation", args.data_dir, args.val_sample)
-    categories = fix_categories(X_train, X_val)
+    prepared = prepare_training_data(args.data_dir, args.sample, args.val_sample, args.feature_set)
+    X_train, y_train, X_val, y_val = prepared.X_train, prepared.y_train, prepared.X_val, prepared.y_val
 
     params = base_params(args.class_weight, args.n_estimators)
     if args.params_file:
@@ -70,6 +65,7 @@ def main(argv: list[str] | None = None) -> Path:
         mlflow.log_params({**params, "sample": args.sample, "train_rows": len(X_train)})
         if args.params_file:
             mlflow.log_artifact(str(args.params_file), "params")
+        log_feature_set(prepared.engineer, X_train.columns)
         log_data_manifest(args.data_dir)
 
         model = lgb.LGBMClassifier(**params)
@@ -82,7 +78,7 @@ def main(argv: list[str] | None = None) -> Path:
         training_seconds = time.perf_counter() - started
         mlflow.log_metrics({"training_seconds": training_seconds, "best_iteration": model.best_iteration_})
 
-        python_model = data.models.LightGBMDelayModel(model.booster_, categories)
+        python_model = LightGBMDelayModel(model.booster_, prepared.categories, prepared.engineer)
         evaluation = {"validation": timed_evaluation(y_val, model.predict_proba, X_val)}
         if args.evaluate_test:
             evaluation["test"] = evaluate_raw_test(python_model, args.data_dir)
@@ -93,6 +89,7 @@ def main(argv: list[str] | None = None) -> Path:
         write_report(output_dir, {
             "run_id": run.info.run_id,
             "params": params,
+            "feature_set": prepared.engineer.to_config(),
             "train_rows": len(X_train),
             "best_iteration": model.best_iteration_,
             "training_seconds": training_seconds,

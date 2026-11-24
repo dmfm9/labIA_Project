@@ -3,7 +3,6 @@
 import argparse
 import json
 import os
-import os
 import time
 from pathlib import Path
 
@@ -13,11 +12,12 @@ import pandas as pd
 import xgboost as xgb
 from sklearn.utils.class_weight import compute_sample_weight
 
-import data.models
+from data.models import XGBDelayModel
 from utils import (
-    DEFAULT_EXPERIMENT, evaluate_raw_test, experiment_name, fix_categories, flat_metrics, load, log_data_manifest,
-    log_and_register, print_summary, timed_evaluation, write_report,
+    DEFAULT_EXPERIMENT, DEFAULT_FEATURE_SET, evaluate_raw_test, experiment_name, flat_metrics, log_and_register,
+    log_data_manifest, log_feature_set, prepare_training_data, print_summary, timed_evaluation, write_report,
 )
+
 
 def base_params(n_estimators: int = 2000) -> dict:
     """Defaults; early stopping on validation picks the actual number of trees."""
@@ -38,8 +38,10 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs"),
                         help="Reports are written to OUTPUT_DIR/<run id>/.")
+    parser.add_argument("--feature-set", type=Path, default=DEFAULT_FEATURE_SET,
+                        help="JSON listing the feature blocks, e.g. config/feature_set.json.")
     parser.add_argument("--sample", type=int, default=0,
-                    help="Training rows to sample; 0 uses all.")
+                        help="Training rows to sample; 0 uses all.")
     parser.add_argument("--val-sample", type=int, default=0,
                         help="Validation rows to sample; 0 uses all.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
@@ -50,9 +52,8 @@ def main(argv: list[str] | None = None) -> Path:
                         help="JSON of XGBoost parameters, e.g. best_params.json from tune_xgboost.py.")
     args = parser.parse_args(argv)
 
-    X_train, y_train = load("train", args.data_dir, args.sample)
-    X_val, y_val = load("validation", args.data_dir, args.val_sample)
-    categories = fix_categories(X_train, X_val)
+    prepared = prepare_training_data(args.data_dir, args.sample, args.val_sample, args.feature_set)
+    X_train, y_train, X_val, y_val = prepared.X_train, prepared.y_train, prepared.X_val, prepared.y_val
 
     params = base_params(args.n_estimators)
     if args.params_file:
@@ -70,6 +71,7 @@ def main(argv: list[str] | None = None) -> Path:
                            "train_rows": len(X_train)})
         if args.params_file:
             mlflow.log_artifact(str(args.params_file), "params")
+        log_feature_set(prepared.engineer, X_train.columns)
         log_data_manifest(args.data_dir)
 
         model = xgb.XGBClassifier(**params)
@@ -84,7 +86,7 @@ def main(argv: list[str] | None = None) -> Path:
         best_iteration = model.best_iteration + 1  # trees kept; XGBoost counts from 0
         mlflow.log_metrics({"training_seconds": training_seconds, "best_iteration": best_iteration})
 
-        python_model = data.models.XGBDelayModel(model.get_booster()[:best_iteration], categories)
+        python_model = XGBDelayModel(model.get_booster()[:best_iteration], prepared.categories, prepared.engineer)
         evaluation = {"validation": timed_evaluation(y_val, model.predict_proba, X_val)}
         if args.evaluate_test:
             evaluation["test"] = evaluate_raw_test(python_model, args.data_dir)
@@ -95,6 +97,7 @@ def main(argv: list[str] | None = None) -> Path:
         write_report(output_dir, {
             "run_id": run.info.run_id,
             "params": {**params, "class_weight": args.class_weight},
+            "feature_set": prepared.engineer.to_config(),
             "train_rows": len(X_train),
             "best_iteration": best_iteration,
             "training_seconds": training_seconds,

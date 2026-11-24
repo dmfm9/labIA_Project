@@ -4,27 +4,30 @@ import hashlib
 import json
 import os
 import time
+import tempfile
+from dataclasses import dataclass
 from pathlib import Path
-import pyarrow.parquet as pq
+
+import joblib
 import mlflow
 import numpy as np
 import pandas as pd
-import tempfile
-import joblib
+import pyarrow.parquet as pq
+from mlflow.models import ModelSignature
+from mlflow.types import ColSpec, Schema
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, log_loss,
     precision_recall_fscore_support, roc_auc_score,
 )
 
-from mlflow.models import ModelSignature
-from mlflow.types import ColSpec, Schema
-
-from data.features import build_features
+from data.feature_engineer import FeatureEngineer
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
 
 CATEGORICAL = ["Reporting_Airline", "Origin", "Dest"]
 DEFAULT_EXPERIMENT = "flight-delay-classifier"
 CLASS_INDEX = {name: i for i, name in enumerate(CLASS_NAMES)}
+# Resolved from this file, so it works from the repository root, from tests and inside the Docker image.
+DEFAULT_FEATURE_SET = Path(__file__).resolve().parents[1] / "config" / "feature_set.json"
 
 SIGNATURE = ModelSignature(
     inputs=Schema([
@@ -41,7 +44,8 @@ SCALAR_METRICS = (
 )
 
 
-def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
+def load_raw(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
+    """Raw flight records (the 8 API fields) and numeric labels. Features are built later, by the engineer."""
     cols = list(FEATURE_COLUMNS) + [TARGET_COLUMN]
     pf = pq.ParquetFile(data_dir / f"{split}.parquet")
     total = pf.metadata.num_rows
@@ -59,9 +63,7 @@ def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.Data
     else:
         frame = pf.read(columns=cols).to_pandas()
 
-    X = build_features(frame.loc[:, list(FEATURE_COLUMNS)])
-    y = frame[TARGET_COLUMN].map(CLASS_INDEX)
-    return X, y
+    return frame.loc[:, list(FEATURE_COLUMNS)], frame[TARGET_COLUMN].map(CLASS_INDEX)
 
 
 def fix_categories(X_train: pd.DataFrame, *others: pd.DataFrame) -> dict[str, list[str]]:
@@ -70,6 +72,46 @@ def fix_categories(X_train: pd.DataFrame, *others: pd.DataFrame) -> dict[str, li
         for X in others:
             X[col] = pd.Categorical(X[col], categories=X_train[col].cat.categories)
     return {col: X_train[col].cat.categories.tolist() for col in CATEGORICAL}
+
+
+@dataclass
+class TrainingData:
+    engineer: FeatureEngineer          # fitted on the training rows only; goes inside the saved model
+    categories: dict[str, list[str]]   # airline / airport categories of the training rows
+    X_train: pd.DataFrame
+    y_train: pd.Series
+    X_val: pd.DataFrame
+    y_val: pd.Series
+
+
+def prepare_training_data(
+    data_dir: Path, sample: int | None = None, val_sample: int | None = None,
+    feature_set: Path = DEFAULT_FEATURE_SET,
+) -> TrainingData:
+    """The single place where training features are built: training, tuning and the saved model share it.
+
+    Everything learned (route medians, categories) comes from the training rows; validation rows are
+    only transformed. With --sample the statistics are fitted on the sample, so use --sample 0 for
+    the final model.
+    """
+    raw_train, y_train = load_raw("train", data_dir, sample)
+    raw_val, y_val = load_raw("validation", data_dir, val_sample)
+    engineer = FeatureEngineer.from_config(feature_set)
+    X_train = engineer.fit_features(raw_train)
+    X_val = engineer.features(raw_val)
+    categories = fix_categories(X_train, X_val)
+    return TrainingData(engineer, categories, X_train, y_train, X_val, y_val)
+
+
+def log_feature_set(engineer: FeatureEngineer, columns) -> None:
+    """Record which features a run used, so every model version can be traced to its feature set."""
+    mlflow.log_params({
+        "feature_set": engineer.name,
+        "feature_blocks": ",".join(engineer.blocks) or "none",
+        "feature_stateful": ",".join(engineer.stateful) or "none",
+        "n_features": len(columns),
+    })
+    mlflow.log_dict({**engineer.to_config(), "columns": list(columns)}, "feature_set.json")
 
 
 def experiment_name(default: str = DEFAULT_EXPERIMENT) -> str:
@@ -140,6 +182,8 @@ def write_report(output_dir: Path, report: dict) -> None:
         f"- MLflow run: `{report['run_id']}`",
         f"- Class weight: `{report['params'].get('class_weight')}`, training rows: {report['train_rows']:,}",
     ]
+    if report.get("feature_set"):
+        lines.append(f"- Feature set: `{report['feature_set']['name']}`")
     if report.get("best_iteration") is not None:
         lines.append(f"- Best iteration: {report['best_iteration']}")
     lines += [f"- Training time: {report['training_seconds']:.0f} s", ""]
@@ -189,12 +233,14 @@ def evaluate_raw_test(python_model, data_dir: Path) -> dict:
         test[TARGET_COLUMN].map(CLASS_INDEX), python_model.predict_proba, test.loc[:, list(FEATURE_COLUMNS)],
     )
 
+
 def model_size_mb(python_model) -> float:
     """Tamanho aproximado do modelo serializado, escrito em disco (não duplica a RAM)."""
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "model.joblib"
         joblib.dump(python_model, path)
         return path.stat().st_size / 1e6
+
 
 def log_and_register(python_model, data_dir: Path, evaluation: dict) -> None:
     """Função única universal para registar o modelo no MLflow Registry, aplicar tags e aliases."""
@@ -209,14 +255,14 @@ def log_and_register(python_model, data_dir: Path, evaluation: dict) -> None:
     # O gate usa estes valores para garantir comparações justas e limitar o custo do modelo.
     mlflow.log_metric("model_size_mb", model_size_mb(python_model))
     mlflow.log_param("val_rows", evaluation["validation"]["rows"])
-    
+
     info = mlflow.pyfunc.log_model(
         name="model",
         python_model=python_model,
         input_example=example,
         signature=SIGNATURE,
         code_paths=[str(Path(__file__).parent / "data")],
-        registered_model_name=model_name,      
+        registered_model_name=model_name,
     )
 
     if model_name:

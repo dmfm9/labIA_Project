@@ -1,0 +1,5 @@
+{
+  "name": "calendar_route",
+  "stateless_blocks": ["calendar"],
+  "stateful_blocks": ["route"]
+}

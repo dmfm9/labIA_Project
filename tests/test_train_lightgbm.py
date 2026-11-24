@@ -1,7 +1,6 @@
 """Tests for model training, tuning, the results report and the saved serving model."""
 
 import json
-from pathlib import Path
 
 import mlflow
 import numpy as np
@@ -47,11 +46,13 @@ def test_one_command_trains_reports_and_saves_a_raw_input_model(processed_dir, t
     assert sum(map(sum, report["evaluation"]["test"]["confusion_matrix"])) == 150
     assert (output_dir / "report.md").exists()
     assert (output_dir / "confusion_matrix_validation.csv").exists()
+    assert report["feature_set"]["stateful_blocks"] == ["route"]
 
     run = mlflow.get_run(report["run_id"])
     assert "validation_recall_severe_delay" in run.data.metrics
     assert "test_macro_f1" in run.data.metrics
     assert {"test_roc_auc", "test_quadratic_kappa", "test_predict_seconds"} <= set(run.data.metrics)
+    assert run.data.params["feature_set"] == "calendar_route"
     assert report["training_seconds"] > 0
 
     model = mlflow.pyfunc.load_model(f"runs:/{report['run_id']}/model")
@@ -64,22 +65,25 @@ def test_one_command_trains_reports_and_saves_a_raw_input_model(processed_dir, t
     assert set(predictions) <= set(CLASS_NAMES)
 
 
-def test_tuned_parameters_feed_the_training_command(processed_dir, tmp_path, monkeypatch):
+def test_tuned_parameters_feed_the_training_command(cv_dir, tmp_path, monkeypatch):
+    """The tuner optimises the time-split CV, so it needs data covering the CV folds (cv_dir)."""
     monkeypatch.setenv("MLFLOW_TRACKING_URI", (tmp_path / "mlruns").as_uri())
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "test-tuning")
     params_file = tmp_path / "lightgbm_best_params.json"
 
     tune_main([
-        "--data-dir", str(processed_dir), "--output", str(params_file),
+        "--data-dir", str(cv_dir), "--output", str(params_file),
         "--trials", "3", "--sample", "0", "--val-sample", "0", "--n-estimators", "30",
     ])
 
     best = json.loads(params_file.read_text())
     assert {"num_leaves", "learning_rate", "min_child_samples", "reg_lambda"} <= set(best)
-    assert (tmp_path / "lightgbm_trials.csv").exists()
+    trials = pd.read_csv(tmp_path / "lightgbm_trials.csv")
+    assert len(trials) == 3
+    assert {"user_attrs_recall_severe_delay", "user_attrs_log_loss"} <= set(trials.columns)
 
     output_dir = main([
-        "--data-dir", str(processed_dir), "--output-dir", str(tmp_path / "outputs"),
+        "--data-dir", str(cv_dir), "--output-dir", str(tmp_path / "outputs"),
         "--sample", "0", "--n-estimators", "30", "--params-file", str(params_file),
     ])
     run = mlflow.get_run(json.loads((output_dir / "report.json").read_text())["run_id"])

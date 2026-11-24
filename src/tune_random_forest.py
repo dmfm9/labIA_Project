@@ -13,10 +13,9 @@ import optuna
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import f1_score
 
-
-from train_random_forest import DEFAULT_EXPERIMENT, base_params
 from data.models import to_codes
-from utils import experiment_name, fix_categories, load
+from train_random_forest import base_params
+from utils import DEFAULT_EXPERIMENT, DEFAULT_FEATURE_SET, experiment_name, log_feature_set, prepare_training_data
 
 
 def search_space(trial: optuna.Trial) -> dict:
@@ -32,6 +31,7 @@ def search_space(trial: optuna.Trial) -> dict:
 def main(argv: list[str] | None = None) -> Path:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
+    parser.add_argument("--feature-set", type=Path, default=DEFAULT_FEATURE_SET)
     parser.add_argument("--output", type=Path, default=Path("config/rando_forest_best_params.json"))
     parser.add_argument("--trials", type=int, default=20)
     parser.add_argument("--sample", type=int, default=500_000, help="Training rows per trial; 0 uses all.")
@@ -40,10 +40,10 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--n-estimators", type=int, default=100, help="Trees per trial.")
     args = parser.parse_args(argv)
 
-    X_train, y_train = load("train", args.data_dir, args.sample)
-    X_val, y_val = load("validation", args.data_dir, args.val_sample)
-    categories = fix_categories(X_train, X_val)
-    X_train, X_val = to_codes(X_train, categories), to_codes(X_val, categories)
+    prepared = prepare_training_data(args.data_dir, args.sample, args.val_sample, args.feature_set)
+    y_train, y_val = prepared.y_train, prepared.y_val
+    X_train = to_codes(prepared.X_train, prepared.categories)
+    X_val = to_codes(prepared.X_val, prepared.categories)
 
     def objective(trial: optuna.Trial) -> float:
         # A forest has no boosting rounds to report, so trials run to completion without pruning.
@@ -68,6 +68,7 @@ def main(argv: list[str] | None = None) -> Path:
             "trials": args.trials, "sample": args.sample, "val_sample": args.val_sample,
             "class_weight": args.class_weight, "n_estimators": args.n_estimators, "sampler": "TPE(seed=42)",
         })
+        log_feature_set(prepared.engineer, X_train.columns)
         study.optimize(objective, n_trials=args.trials)
 
         best = study.best_params
