@@ -1,0 +1,43 @@
+schema: '2.0'
+stages:
+  prepare:
+    cmd: python src/prepare_data.py --input-dir dataset --output-dir 
+      data/processed_v2 --data-start 2022-01-01 --data-end 2024-01-01 
+      --validation-start 2023-07-01 --test-start 2023-10-01 --min-class-count 1 
+      --class-shift-threshold 0.05
+    deps:
+    - path: dataset
+      hash: md5
+      md5: 90ffbba67e6a387b34e8a0a0598f2b84.dir
+      size: 6130340025
+      nfiles: 24
+    - path: src/data/features.py
+      hash: md5
+      md5: 0d9218c2de3eddd67c45340401949346
+      size: 1241
+    - path: src/data/quality.py
+      hash: md5
+      md5: 282ae9350c31daa0c44e408fb3fe1f91
+      size: 931
+    - path: src/data/schema.py
+      hash: md5
+      md5: bbf4833e480e414a371f7a41698aaab0
+      size: 7454
+    - path: src/prepare_data.py
+      hash: md5
+      md5: ade01c33fa1c79758c84b784366a396a
+      size: 29612
+    params:
+      params.yaml:
+        prepare.class_shift_threshold: 0.05
+        prepare.data_end: '2024-01-01'
+        prepare.data_start: '2022-01-01'
+        prepare.min_class_count: 1
+        prepare.test_start: '2023-10-01'
+        prepare.validation_start: '2023-07-01'
+    outs:
+    - path: data/processed_v2
+      hash: md5
+      md5: e4f5f52f73c3ac6bd2488898b2e0365f.dir
+      size: 275756070
+      nfiles: 5
