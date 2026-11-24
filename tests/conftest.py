@@ -1,100 +1,79 @@
-"""Tune LightGBM with Optuna on time-split CV macro-F1 and log every trial to MLflow.
+"""Shared pytest fixtures and synthetic dataset builders for offline unit/integration tests."""
 
-The test split is never read here. Train the final model with the result:
-    python src/train_lightgbm.py --params-file config/lightgbm_best_params.json --sample 0 --evaluate-test
-"""
-
-import argparse
-import json
 from pathlib import Path
 
-import mlflow
-import optuna
+import numpy as np
+import pandas as pd
+import pytest
 
-from cv import CV_EXPERIMENT, cross_validate, load_frame
-from train_lightgbm import base_params
-from utils import experiment_name
-
-
-def search_space(trial: optuna.Trial) -> dict:
-    """Parameters with the most effect on tree complexity, learning speed and regularisation."""
-    return {
-        "num_leaves": trial.suggest_int("num_leaves", 15, 255, log=True),
-        "learning_rate": trial.suggest_float("learning_rate", 0.05, 0.3, log=True),
-        "min_child_samples": trial.suggest_int("min_child_samples", 20, 500, log=True),
-        "colsample_bytree": trial.suggest_float("colsample_bytree", 0.6, 1.0),
-        "subsample": trial.suggest_float("subsample", 0.6, 1.0),
-        "subsample_freq": 1,
-        "reg_lambda": trial.suggest_float("reg_lambda", 1e-3, 10.0, log=True),
-    }
+from cv import CV_EXPERIMENT, cross_validate, load_frame  # noqa: F401
+from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
 
 
-def main(argv: list[str] | None = None) -> Path:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
-    parser.add_argument("--output", type=Path, default=Path("config/lightgbm_best_params.json"))
-    parser.add_argument("--trials", type=int, default=20)
-    parser.add_argument("--sample", type=int, default=1_000_000, help="Training rows per fold; 0 uses all.")
-    parser.add_argument("--val-sample", type=int, default=500_000, help="Validation rows per fold; 0 uses all.")
-    parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
-    parser.add_argument("--n-estimators", type=int, default=800, help="Upper bound on trees per fold.")
-    parser.add_argument("--seed", type=int, default=7)
-    args = parser.parse_args(argv)
+def synthetic_split(
+    n: int,
+    start: str,
+    step_days: int = 1,
+    seed: int = 42,
+    airlines: tuple[str, ...] = ("AA", "DL", "UA", "WN"),
+    airports: tuple[str, ...] = ("ATL", "ORD", "DFW", "DEN", "LAX", "JFK"),
+) -> pd.DataFrame:
+    """Build a synthetic flight DataFrame with deterministic class balance and valid schedules."""
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(start, periods=n, freq=f"{step_days}D")
 
-    frame, dates = load_frame(args.data_dir)
-    mlflow.set_experiment(experiment_name(CV_EXPERIMENT))
+    airline_arr = np.asarray(airlines)
+    airport_arr = np.asarray(airports)
+    origins = rng.choice(airport_arr, size=n)
+    dests = rng.choice(airport_arr, size=n)
+    if len(airport_arr) > 1:
+        same = origins == dests
+        dests[same] = np.where(origins[same] == airport_arr[0], airport_arr[1], airport_arr[0])
 
-    def objective(trial: optuna.Trial) -> float:
-        params = {**base_params(args.class_weight, args.n_estimators), **search_space(trial)}
-        report = cross_validate(
-            frame=frame,
-            dates=dates,
-            feature_set="final",
-            params=params,
-            sample=args.sample,
-            val_sample=args.val_sample,
-            seed=args.seed,
-            run_name=f"trial-{trial.number}",
-        )
-        summary = report["summary"]
-        trial.set_user_attr("cv_run_id", report["run_id"])
-        trial.set_user_attr("macro_f1_std", summary["macro_f1"]["std"])
-        trial.set_user_attr("recall_severe_delay", summary["recall_severe_delay"]["mean"])
-        trial.set_user_attr("log_loss", summary["log_loss"]["mean"])
-        trial.set_user_attr("best_iteration_max", max(f["best_iteration"] for f in report["folds"]))
-        return summary["macro_f1"]["mean"]
+    dep_hours = rng.integers(6, 22, size=n)
+    dep_mins = rng.choice([0, 15, 30, 45], size=n)
+    crs_dep = dep_hours * 100 + dep_mins
 
-    study = optuna.create_study(
-        study_name="lightgbm-cv-macro-f1",
-        direction="maximize",
-        sampler=optuna.samplers.TPESampler(seed=args.seed),
-    )
-    with mlflow.start_run(run_name=f"optuna-cv-{args.trials}-trials"):
-        mlflow.set_tags({"model_type": "lightgbm", "feature_set": "final", "cv": "expanding_window"})
-        mlflow.log_params({
-            "trials": args.trials, "sample": args.sample, "val_sample": args.val_sample, "seed": args.seed,
-            "class_weight": args.class_weight, "n_estimators_cap": args.n_estimators,
-            "sampler": f"TPE(seed={args.seed})", "objective": "cv macro_f1 mean",
-        })
-        study.optimize(objective, n_trials=args.trials)
+    elapsed = rng.integers(60, 300, size=n).astype(float)
+    arr_total = (dep_hours * 60 + dep_mins + elapsed.astype(int)) % 1440
+    crs_arr = (arr_total // 60) * 100 + (arr_total % 60)
 
-        best = {**study.best_params, "subsample_freq": 1}
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(best, indent=2) + "\n")
-
-        trials_csv = args.output.with_name(args.output.stem.replace("_best_params", "") + "_trials.csv")
-        study.trials_dataframe().to_csv(trials_csv, index=False)
-        mlflow.log_metric("best_cv_macro_f1", study.best_value)
-        mlflow.log_artifact(str(args.output))
-        mlflow.log_artifact(str(trials_csv))
-
-    print(f"\nBest CV macro-F1 {study.best_value:.4f} ± {study.best_trial.user_attrs['macro_f1_std']:.4f} "
-          f"(trial {study.best_trial.number}, severe recall {study.best_trial.user_attrs['recall_severe_delay']:.4f})")
-    for key, value in best.items():
-        print(f"  {key:<18}{value}")
-    print(f"Parameters written to {args.output.resolve()}; trials in {trials_csv.resolve()}")
-    return args.output
+    df = pd.DataFrame({
+        "FlightDate": dates.strftime("%Y-%m-%d"),
+        "Reporting_Airline": rng.choice(airline_arr, size=n),
+        "Origin": origins,
+        "Dest": dests,
+        "CRSDepTime": crs_dep.astype("int64"),
+        "CRSArrTime": crs_arr.astype("int64"),
+        "CRSElapsedTime": elapsed,
+        "Distance": (elapsed * 7.5 + rng.normal(0, 20, size=n)).clip(50).astype(float),
+        TARGET_COLUMN: np.resize(CLASS_NAMES, n),
+    })
+    return df[[*FEATURE_COLUMNS, TARGET_COLUMN]]
 
 
-if __name__ == "__main__":
-    main()
+def _write_dataset(tmp_path: Path) -> Path:
+    data_dir = tmp_path / "processed_v2"
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    # 365 dias em 2022 -> garante cobertura completa de treino para os 3 folds da CV
+    train = synthetic_split(365, "2022-01-01", step_days=1, seed=42)
+    # 270 dias de Jan a Set 2023 -> cobre winter, spring e summer (90 dias cada)
+    val = synthetic_split(270, "2023-01-01", step_days=1, seed=43)
+    # 150 linhas em Out-Dez 2023 -> corresponde aos asserts == 150 nos testes de treino
+    test = synthetic_split(150, "2023-10-01", step_days=1, seed=44)
+
+    train.to_parquet(data_dir / "train.parquet", index=False)
+    val.to_parquet(data_dir / "validation.parquet", index=False)
+    test.to_parquet(data_dir / "test.parquet", index=False)
+    return data_dir
+
+
+@pytest.fixture
+def processed_dir(tmp_path: Path) -> Path:
+    return _write_dataset(tmp_path)
+
+
+@pytest.fixture
+def cv_dir(tmp_path: Path) -> Path:
+    return _write_dataset(tmp_path)
