@@ -13,6 +13,7 @@ Quality gate (só quando TO_ALIAS == "production"), configurável (vazio = valor
     GATE_TOLERANCE           queda máxima de macro-F1/recall/kappa face à referência (0.005)
     GATE_LOGLOSS_TOLERANCE   subida máxima do log-loss face à referência (0.02)
     GATE_MIN_MACRO_F1        macro-F1 mínimo quando ainda não há produção (0.30)
+    GATE_MIN_SEVERE_RECALL   floor opcional de recall severe_delay (sem valor = desativado)
     GATE_MAX_LATENCY_RATIO   latência máxima como múltiplo da produção (3.0)
     GATE_MAX_MODEL_MB        tamanho máximo do modelo; 0 desativa (300)
     GATE_REQUIRE_COMPARABLE  rejeita se a validação for diferente (true)
@@ -70,6 +71,7 @@ def env_float(name: str, default: float) -> float:
 class GateConfig:
     tolerance: float = 0.005
     min_macro_f1: float = 0.30
+    min_severe_recall: float | None = None
     logloss_tolerance: float = 0.02
     max_latency_ratio: float = 3.0
     max_model_mb: float = 300.0
@@ -78,9 +80,14 @@ class GateConfig:
     @classmethod
     def from_env(cls) -> "GateConfig":
         d = cls()
+        raw_min_severe_recall = os.environ.get("GATE_MIN_SEVERE_RECALL", "").strip()
+        min_severe_recall = float(raw_min_severe_recall) if raw_min_severe_recall else None
+        if min_severe_recall is not None and not 0 <= min_severe_recall <= 1:
+            raise ValueError("GATE_MIN_SEVERE_RECALL tem de estar entre 0 e 1.")
         return cls(
             tolerance=env_float("GATE_TOLERANCE", d.tolerance),
             min_macro_f1=env_float("GATE_MIN_MACRO_F1", d.min_macro_f1),
+            min_severe_recall=min_severe_recall,
             logloss_tolerance=env_float("GATE_LOGLOSS_TOLERANCE", d.logloss_tolerance),
             max_latency_ratio=env_float("GATE_MAX_LATENCY_RATIO", d.max_latency_ratio),
             max_model_mb=env_float("GATE_MAX_MODEL_MB", d.max_model_mb),
@@ -187,6 +194,16 @@ def check_gate(
         lines.append(f"{SIZE_METRIC}: {size:.1f} MB (limite {cfg.max_model_mb:.0f}) -> {'OK' if ok else 'GRANDE DEMAIS'}")
         if not ok:
             failures.append(SIZE_METRIC)
+
+    if cfg.min_severe_recall is not None:
+        recall = new["validation_recall_severe_delay"]
+        ok = recall >= cfg.min_severe_recall
+        lines.append(
+            f"validation_recall_severe_delay: {recall:.4f} "
+            f"(mínimo {cfg.min_severe_recall:.4f}) -> {'OK' if ok else 'ABAIXO DO MÍNIMO'}"
+        )
+        if not ok:
+            failures.append("validation_recall_severe_delay_minimum")
 
     current = current_production(client, name)
     if current is None or reset_reference:

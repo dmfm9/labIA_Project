@@ -114,6 +114,7 @@ jobs:
           GATE_TOLERANCE: ${{ vars.GATE_TOLERANCE }}
           GATE_LOGLOSS_TOLERANCE: ${{ vars.GATE_LOGLOSS_TOLERANCE }}
           GATE_MIN_MACRO_F1: ${{ vars.GATE_MIN_MACRO_F1 }}
+          GATE_MIN_SEVERE_RECALL: ${{ vars.GATE_MIN_SEVERE_RECALL }}
           GATE_MAX_LATENCY_RATIO: ${{ vars.GATE_MAX_LATENCY_RATIO }}
           GATE_MAX_MODEL_MB: ${{ vars.GATE_MAX_MODEL_MB }}
           GATE_REQUIRE_COMPARABLE: ${{ vars.GATE_REQUIRE_COMPARABLE }}
@@ -124,6 +125,7 @@ jobs:
             -e MLFLOW_MODEL_NAME -e FROM_ALIAS -e TO_ALIAS \
             -e GITHUB_ACTOR -e GITHUB_RUN_ID -e GITHUB_SERVER_URL -e GITHUB_REPOSITORY \
             -e GATE_TOLERANCE -e GATE_LOGLOSS_TOLERANCE -e GATE_MIN_MACRO_F1 \
+            -e GATE_MIN_SEVERE_RECALL \
             -e GATE_MAX_LATENCY_RATIO -e GATE_MAX_MODEL_MB -e GATE_REQUIRE_COMPARABLE \
             -e RESET_REFERENCE \
             -v "$PWD/model-promotion:/promo:ro" \

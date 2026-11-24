@@ -79,6 +79,19 @@ def test_first_production_deploy_passes_above_the_minimum(client):
     assert alias_version(client, "production") == candidate
 
 
+def test_optional_severe_recall_floor_rejects_a_candidate(client):
+    add_version(client, "candidate", macro_f1=0.55, severe_recall=0.50)
+
+    with pytest.raises(promote_model.GateRejected, match="validation_recall_severe_delay_minimum"):
+        promote_model.promote(
+            client,
+            NAME,
+            "candidate",
+            "production",
+            config=promote_model.GateConfig(min_macro_f1=0.30, min_severe_recall=0.60),
+        )
+
+
 def test_better_candidate_replaces_production(client):
     add_version(client, "production", macro_f1=0.60, severe_recall=0.50)
     better = add_version(client, "staging", macro_f1=0.65, severe_recall=0.55)
