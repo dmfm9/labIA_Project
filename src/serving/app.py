@@ -3,18 +3,132 @@
 from __future__ import annotations
 
 import os
+import json
 import threading
 import time
 from collections.abc import Callable
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, request
-from werkzeug.exceptions import BadRequest
+from flask import Flask, Response, g, jsonify, request
+from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from data.schema import CLASS_NAMES, InvalidInstances, prepare_inference_features
 
 RETRY_SECONDS = 15  # minimum interval between model loading attempts
 STRING_COLUMNS = ["FlightDate", "Reporting_Airline", "Origin", "Dest"]
+DEFAULT_MAX_CONTENT_LENGTH = 1024 * 1024
+DEFAULT_MAX_BATCH_SIZE = 1000
+METRIC_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+
+
+def _positive_int_setting(name: str, override: int | None, default: int) -> int:
+    raw = str(override) if override is not None else os.getenv(name, str(default))
+    try:
+        value = int(raw)
+    except ValueError as error:
+        raise ValueError(f"{name} must be a positive integer.") from error
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer.")
+    return value
+
+
+class ApiMetrics:
+    """Small in-process Prometheus exposition for the single-worker serving container."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._requests: Counter[tuple[str, int]] = Counter()
+        self._duration_buckets: Counter[tuple[str, float]] = Counter()
+        self._duration_count: Counter[str] = Counter()
+        self._duration_sum: Counter[str] = Counter()
+        self._predictions: Counter[str] = Counter()
+        self._prediction_log_skipped: Counter[str] = Counter()
+        self._model_load_failures = 0
+
+    def observe_request(self, route: str, status: int, duration: float) -> None:
+        with self._lock:
+            self._requests[(route, status)] += 1
+            self._duration_count[route] += 1
+            self._duration_sum[route] += duration
+            for boundary in METRIC_BUCKETS:
+                if duration <= boundary:
+                    self._duration_buckets[(route, boundary)] += 1
+
+    def observe_predictions(self, predictions: list[str]) -> None:
+        with self._lock:
+            self._predictions.update(predictions)
+
+    def observe_model_load_failure(self) -> None:
+        with self._lock:
+            self._model_load_failures += 1
+
+    def observe_prediction_log_skipped(self, reason: str) -> None:
+        with self._lock:
+            self._prediction_log_skipped[reason] += 1
+
+    def render(self) -> str:
+        with self._lock:
+            requests = self._requests.copy()
+            duration_buckets = self._duration_buckets.copy()
+            duration_count = self._duration_count.copy()
+            duration_sum = self._duration_sum.copy()
+            predictions = self._predictions.copy()
+            prediction_log_skipped = self._prediction_log_skipped.copy()
+            load_failures = self._model_load_failures
+
+        lines = [
+            "# HELP flight_api_http_requests_total Total HTTP requests handled.",
+            "# TYPE flight_api_http_requests_total counter",
+        ]
+        for (route, status), count in sorted(requests.items()):
+            lines.append(
+                f'flight_api_http_requests_total{{route="{route}",status="{status}"}} {count}'
+            )
+        lines += [
+            "# HELP flight_api_request_duration_seconds HTTP request duration in seconds.",
+            "# TYPE flight_api_request_duration_seconds histogram",
+        ]
+        for route in sorted(duration_count):
+            for boundary in METRIC_BUCKETS:
+                count = duration_buckets[(route, boundary)]
+                lines.append(
+                    f'flight_api_request_duration_seconds_bucket{{route="{route}",le="{boundary:g}"}} {count}'
+                )
+            lines.append(
+                f'flight_api_request_duration_seconds_bucket{{route="{route}",le="+Inf"}} '
+                f'{duration_count[route]}'
+            )
+            lines.append(
+                f'flight_api_request_duration_seconds_sum{{route="{route}"}} {duration_sum[route]:.9f}'
+            )
+            lines.append(
+                f'flight_api_request_duration_seconds_count{{route="{route}"}} {duration_count[route]}'
+            )
+        lines += [
+            "# HELP flight_api_predictions_total Predictions returned by class.",
+            "# TYPE flight_api_predictions_total counter",
+        ]
+        for name in CLASS_NAMES:
+            lines.append(
+                f'flight_api_predictions_total{{class="{name}"}} {predictions[name]}'
+            )
+        lines += [
+            "# HELP flight_api_prediction_log_skipped_total Requests omitted from the prediction ledger.",
+            "# TYPE flight_api_prediction_log_skipped_total counter",
+        ]
+        for reason, count in sorted(prediction_log_skipped.items()):
+            lines.append(
+                f'flight_api_prediction_log_skipped_total{{reason="{reason}"}} {count}'
+            )
+        lines += [
+            "# HELP flight_api_model_load_failures_total Failed model load attempts.",
+            "# TYPE flight_api_model_load_failures_total counter",
+            f"flight_api_model_load_failures_total {load_failures}",
+        ]
+        return "\n".join(lines) + "\n"
 
 
 def model_uri_from_env() -> str | None:
@@ -46,10 +160,37 @@ def create_app(
     model: Any | None = None,
     model_loader: Callable[[], Any] = load_model,
     load_on_startup: bool = True,
+    max_content_length: int | None = None,
+    max_batch_size: int | None = None,
+    prediction_log_path: str | Path | None = None,
 ) -> Flask:
     app = Flask(__name__)
+    max_content_length = _positive_int_setting(
+        "API_MAX_CONTENT_LENGTH", max_content_length, DEFAULT_MAX_CONTENT_LENGTH,
+    )
+    max_batch_size = _positive_int_setting(
+        "API_MAX_BATCH_SIZE", max_batch_size, DEFAULT_MAX_BATCH_SIZE,
+    )
+    app.config["MAX_CONTENT_LENGTH"] = max_content_length
+    log_path = prediction_log_path or os.getenv("PREDICTION_LOG_PATH")
+    log_path = Path(log_path) if log_path else None
+    metrics = ApiMetrics()
+    prediction_log_lock = threading.Lock()
     state: dict[str, Any] = {"model": model, "last_attempt": float("-inf")}
     lock = threading.Lock()
+
+    @app.before_request
+    def start_request_timer():
+        g.request_started_at = time.perf_counter()
+
+    @app.after_request
+    def record_request_metrics(response):
+        if request.endpoint != "metrics" and hasattr(g, "request_started_at"):
+            route = request.endpoint or "not_found"
+            metrics.observe_request(
+                route, response.status_code, time.perf_counter() - g.request_started_at,
+            )
+        return response
 
     def get_model() -> Any | None:
         """Returns the model; if it failed, it retries at most every RETRY_SECONDS in RETRY_SECONDS."""
@@ -62,8 +203,26 @@ def create_app(
                     state["model"] = model_loader()
                     app.logger.info("Model loaded.")
                 except Exception:
+                    metrics.observe_model_load_failure()
                     app.logger.exception("Model load failed.")
         return state["model"]
+
+    def write_predictions(instances, record_ids: list[str], predictions: list[str]) -> None:
+        if log_path is None:
+            return
+        rows = json.loads(instances.to_json(orient="records"))
+        timestamp = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        with prediction_log_lock:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("a", encoding="utf-8") as handle:
+                for record_id, row, prediction in zip(record_ids, rows, predictions):
+                    handle.write(json.dumps({
+                        "timestamp": timestamp,
+                        "record_id": record_id,
+                        **row,
+                        "prediction": prediction,
+                    }, separators=(",", ":"), allow_nan=False) + "\n")
+                handle.flush()
 
     if load_on_startup:
         get_model()
@@ -72,11 +231,23 @@ def create_app(
     def handle_bad_request(error: BadRequest):
         return _error(400, "invalid_json", "Request body must contain valid JSON.")
 
+    @app.errorhandler(RequestEntityTooLarge)
+    def handle_request_too_large(error: RequestEntityTooLarge):
+        return _error(
+            413,
+            "request_too_large",
+            f"Request body exceeds the {max_content_length}-byte limit.",
+        )
+
     @app.get("/health")
     def health():
         if get_model() is None:
             return _error(503, "model_unavailable", "Prediction model is unavailable.")
         return jsonify({"status": "ok"})
+
+    @app.get("/metrics")
+    def metrics_endpoint():
+        return Response(metrics.render(), mimetype="text/plain; version=0.0.4")
 
     @app.post("/classify")
     def classify():
@@ -90,11 +261,40 @@ def create_app(
                 'Body must be a JSON object with an "instances" array.',
                 [{"index": None, "fields": ["instances"], "message": "missing or malformed"}],
             )
+        raw_instances = payload["instances"]
+        if isinstance(raw_instances, list) and len(raw_instances) > max_batch_size:
+            return _error(
+                413,
+                "batch_too_large",
+                f"Batch contains {len(raw_instances)} instances; maximum is {max_batch_size}.",
+                [{"index": None, "fields": ["instances"], "max_instances": max_batch_size}],
+            )
         try:
             instances = prepare_inference_features(payload["instances"], lenient=True)
         except InvalidInstances as error:
             return _error(422, "invalid_instances",
                           "The request contains invalid flight instances.", error.errors)
+
+        record_ids = None
+        if log_path is not None:
+            if not isinstance(raw_instances, list):
+                return _error(422, "invalid_instances", "Prediction logging requires an instances array.")
+            if any(not isinstance(row, dict) for row in raw_instances):
+                return _error(422, "invalid_instances", "Prediction logging requires object instances.")
+            raw_ids = [row.get("record_id") for row in raw_instances]
+            if all(value is None for value in raw_ids):
+                metrics.observe_prediction_log_skipped("missing_record_id")
+                app.logger.warning("Prediction log skipped: request has no record_id values.")
+            elif any(not isinstance(value, (str, int)) or not str(value).strip() for value in raw_ids):
+                return _error(
+                    422,
+                    "record_id_required",
+                    "If record_id is supplied, every instance must include a non-empty record_id.",
+                )
+            else:
+                record_ids = [str(value).strip() for value in raw_ids]
+                if len(set(record_ids)) != len(record_ids):
+                    return _error(422, "duplicate_record_id", "record_id values must be unique within a batch.")
 
         current = get_model()
         if current is None:
@@ -111,8 +311,15 @@ def create_app(
             app.logger.error("Model returned an invalid prediction response.")
             return _error(500, "invalid_model_response", "The model returned invalid predictions.")
 
+        if record_ids is not None:
+            try:
+                write_predictions(instances, record_ids, predictions)
+            except OSError:
+                app.logger.exception("Prediction log write failed.")
+                return _error(500, "prediction_logging_failed", "Predictions could not be saved.")
+        metrics.observe_predictions(predictions)
         return jsonify({"classifications": predictions})
-        
+
     return app
 
 

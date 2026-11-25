@@ -13,6 +13,8 @@ This project prepares the 2022 and 2023 BTS flight records for arrival-delay cla
 | `src/train.py` | Select the LightGBM, XGBoost, or random-forest trainer |
 | `src/train_*.py` | Train a model, evaluate it, log it to MLflow, and write a report |
 | `src/tune_*.py` | Tune each model family with Optuna |
+| `src/monitor.py` | Report round-level input drift and delayed-label performance |
+| `src/score_endpoint.py` | Capture deployed endpoint predictions with stable record IDs |
 | `src/serving/app.py` | Flask API for health checks and batch classification |
 | `model-promotion/promote_model.py` | Apply MLflow aliases and production quality gates |
 | `.github/workflows/` | CI, training, staging, and production deployment workflows |
@@ -225,6 +227,24 @@ python src\train_random_forest.py --params-file config\rando_forest_best_params.
 
 XGBoost trials use the same median pruner on validation log-loss as LightGBM. Random forest trials have no boosting rounds to report, so they always run to completion with 100 trees each (`--n-estimators`). Each tuning script writes its results to the path selected by `--output` (under `config/` by default).
 
+### Validation and model comparison policy
+
+Use the chronological validation data and expanding-window time-split CV to
+select features, model family, and hyperparameters. CV reports the mean,
+standard deviation, and worst-fold metrics; feature ablation compares the same
+time folds for each candidate. Do not use the test split for tuning or routine
+promotion. Run `--evaluate-test` only for the final selected model and retain
+that report as a one-time estimate of held-out performance.
+
+Production promotion remains an operational quality gate, not a significance
+test: it compares validation macro-F1, severe-delay recall, quadratic kappa,
+and log-loss against the accepted reference, and also checks validation-data
+comparability, model size, and latency. If the team has agreed on a minimum
+acceptable severe-delay recall, set the Actions variable
+`GATE_MIN_SEVERE_RECALL` (a value from 0 to 1); it is deliberately unset by
+default because the assignment does not prescribe an operational cost
+threshold. McNemar's test is not used as a promotion gate.
+
 ### Training in Docker
 
 ```bash
@@ -361,6 +381,39 @@ docker run --rm -p 5000:8080 `
 Set the MLflow authentication variables as needed by the tracking server. Use
 the same `/health` and `/classify` requests above to test the container.
 
+### API request limits, metrics, and prediction logs
+
+The API defaults to a maximum request body of 1 MiB
+(`API_MAX_CONTENT_LENGTH=1048576`) and 1,000 flights per batch
+(`API_MAX_BATCH_SIZE=1000`). A typical flight record has eight short values
+plus repeated JSON field names, so 1,000 records should use a few hundred
+kilobytes. The 1 MiB body limit leaves room for payload variation; the separate
+row limit also bounds parsing and model work if records are unusually compact.
+These are conservative starting limits, not values prescribed by the evaluator.
+Confirm its maximum batch size before deployment and override either setting
+if needed. Requests above either limit return HTTP 413.
+
+The Prometheus-compatible `/metrics` endpoint reports request totals by route
+and status, request-duration histograms, predictions by class, failed model
+loads, and requests omitted from the prediction log. Scrape it from a trusted
+monitoring network; it is not an authenticated endpoint.
+
+To persist API predictions, mount a durable directory and set
+`PREDICTION_LOG_PATH`, for example through the deployment workflow's
+`SERVING_EXTRA_ARGS` variable:
+
+```text
+-v /var/lib/flight/logs:/app/logs -e PREDICTION_LOG_PATH=/app/logs/predictions.jsonl
+```
+
+The service writes one JSONL record per prediction only when that request
+includes a unique `record_id` for every instance. Requests without IDs still
+work, but are counted as skipped because their results cannot be reliably
+matched to delayed labels. `score_endpoint.py` sends the prepared data's IDs,
+and `monitor.py` can read the resulting JSONL file directly. Do not enable
+record logging if the evaluator's caller sends no IDs and cannot use the
+capture script.
+
 ## Data validation
 
 ```powershell
@@ -393,3 +446,52 @@ the MLflow server, model name, data directory, registry, and self-hosted
 runner labels. They cannot run end to end from a fresh local checkout without
 that infrastructure. `model-promotion/promote_model.py` also supports
 `CHECK_ONLY=true` and `ROLLBACK=true` for controlled promotion operations.
+
+## Monitoring future evaluation rounds
+
+Capture predictions from the deployed endpoint before labels are released.
+The prepared round must retain its stable `record_id`; the capture command
+preserves it and the eight canonical model input columns in the output ledger:
+
+```powershell
+python src\score_endpoint.py `
+  --endpoint http://<serving-host>:9000 `
+  --input data\monitoring\round-1-input.parquet `
+  --output data\monitoring\round-1-predictions.parquet
+```
+
+Keep the prediction ledger until labels for that round are released. The labels
+file must contain `record_id` and either `delay_class` or raw `ArrDelay`; the
+monitor joins labels by `record_id`, so do not discard or regenerate these IDs
+between prediction and label release.
+
+Before labels are available, report feature drift only:
+
+```powershell
+python src\monitor.py `
+  --baseline data\processed_v2\train.parquet `
+  --predictions data\monitoring\round-1-predictions.parquet `
+  --output-dir outputs\monitoring\round-1
+```
+
+After labels are released, add the labels file to compute overall performance
+and performance by airline and origin airport:
+
+```powershell
+python src\monitor.py `
+  --baseline data\processed_v2\train.parquet `
+  --predictions data\monitoring\round-1-predictions.parquet `
+  --labels data\monitoring\round-1-labels.parquet `
+  --output-dir outputs\monitoring\round-1 `
+  --min-group-size 200 `
+  --min-severe-recall 0.35 `
+  --fail-on-alert
+```
+
+The recall floor above is an example, not a project-mandated value; choose it
+based on the team's accepted risk. Each run writes JSON and Markdown reports.
+Numeric features use baseline-quantile PSI; airline, origin, destination, and
+month use distribution shift and unseen-category rates. Drift thresholds,
+minimum subgroup size, and the optional severe-recall floor are configurable.
+The CLI can exit non-zero on alerts for later automation. The report can be
+run without labels and refreshed after delayed labels arrive.
