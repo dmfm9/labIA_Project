@@ -91,7 +91,7 @@ def create_app(
                 [{"index": None, "fields": ["instances"], "message": "missing or malformed"}],
             )
         try:
-            instances = prepare_inference_features(payload["instances"])
+            instances = prepare_inference_features(payload["instances"], lenient=True)
         except InvalidInstances as error:
             return _error(422, "invalid_instances",
                           "The request contains invalid flight instances.", error.errors)
@@ -112,7 +112,7 @@ def create_app(
             return _error(500, "invalid_model_response", "The model returned invalid predictions.")
 
         return jsonify({"classifications": predictions})
-
+        
     return app
 
 

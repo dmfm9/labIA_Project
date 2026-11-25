@@ -129,3 +129,17 @@ def test_config_missing_keys_is_rejected(tmp_path):
 
     with pytest.raises(ValueError, match="missing"):
         FeatureEngineer.from_config(path)
+        
+def test_null_elapsed_and_distance_are_imputed_from_the_route(engineer):
+    features = engineer.features([flight(CRSElapsedTime=None, Distance=None)])
+    assert features.loc[0, "CRSElapsedTime"] == 360
+    assert features.loc[0, "Distance"] == 2475
+    assert np.isnan(features.loc[0, "route_elapsed_diff"])   
+
+def test_unseen_route_falls_back_to_global_median(engineer):
+    features = engineer.features([flight(Origin="QQQ", Dest="XXX", CRSElapsedTime=None, Distance=None)])
+    assert features[["CRSElapsedTime", "Distance"]].notna().all().all()
+
+def test_engineer_without_imputer_still_serves_complete_records(engineer):
+    del engineer.imputer_                      
+    assert len(engineer.features([flight()])) == 1

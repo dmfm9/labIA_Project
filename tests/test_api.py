@@ -70,7 +70,6 @@ def test_bts_original_column_names_are_accepted(client):
     {"instances": "bad"},
     {"instances": [42]},
     {"instances": [flight(CRSDepTime=1260)]},
-    {"instances": [flight(Distance=None)]},
     {"foo": []},
 ])
 def test_invalid_instances_return_422(client, payload):
@@ -114,3 +113,6 @@ def test_model_loading_failure_returns_503():
 
     assert response.status_code == 503
     assert response.get_json()["error"] == "model_unavailable"
+    
+def test_null_distance_is_accepted(client):
+    assert client.post("/classify", json={"instances": [flight(Distance=None)]}).status_code == 200

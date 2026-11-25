@@ -40,6 +40,7 @@ COLUMN_ALIASES = {
     "ORIGIN_STATE_ABR": "OriginState",
     "DEST_STATE_ABR": "DestState",
 }
+IMPUTABLE_COLUMNS = ("CRSElapsedTime", "Distance")
 
 _FEATURE_FIELDS = [
     pa.field("FlightDate", pa.string(), nullable=False),
@@ -109,12 +110,9 @@ def valid_hhmm(values: pd.Series) -> pd.Series:
         & ((values.lt(2400) & (values % 100).lt(60)) | values.eq(2400))
     ).fillna(False)
 
-
-def feature_checks(frame: pd.DataFrame) -> dict[str, pd.Series]:
+def feature_checks(frame, null_allowed: dict[str, pd.Series] | None = None) -> dict[str, pd.Series]:
     checks = {
-        "FlightDate": pd.to_datetime(
-            frame["FlightDate"], format="%Y-%m-%d", errors="coerce",
-        ).notna(),
+        "FlightDate": pd.to_datetime(frame["FlightDate"], format="%Y-%m-%d", errors="coerce").notna(),
     }
     for column, pattern in (
         ("Reporting_Airline", r"[A-Z0-9]{2}(?:\(\d+\))?"),
@@ -124,12 +122,15 @@ def feature_checks(frame: pd.DataFrame) -> dict[str, pd.Series]:
     for column in ("CRSDepTime", "CRSArrTime"):
         checks[column] = valid_hhmm(frame[column])
     for column in ("CRSElapsedTime", "Distance"):
-        checks[column] = (np.isfinite(frame[column]) & frame[column].gt(0)).fillna(False)
+        ok = (np.isfinite(frame[column]) & frame[column].gt(0)).fillna(False)
+        if null_allowed and column in null_allowed:
+            ok = ok | null_allowed[column]      
+        checks[column] = ok
     return checks
 
 
-def valid_features(frame: pd.DataFrame) -> pd.Series:
-    return pd.DataFrame(feature_checks(frame), index=frame.index).all(axis=1)
+def valid_features(frame: pd.DataFrame, null_allowed: dict[str, pd.Series] | None = None) -> pd.Series:
+    return pd.DataFrame(feature_checks(frame, null_allowed), index=frame.index).all(axis=1)
 
 
 class InvalidInstances(ValueError):
@@ -140,7 +141,10 @@ class InvalidInstances(ValueError):
         super().__init__(f"Invalid flight instances: {errors}")
 
 
-def prepare_inference_features(instances: list[dict] | pd.DataFrame) -> pd.DataFrame:
+def prepare_inference_features(
+    instances: list[dict] | pd.DataFrame,
+    lenient: bool = False,
+) -> pd.DataFrame:
     """Validate prediction inputs, including future dates and valid unseen codes.
 
     Keep every row in order, or raise InvalidInstances for the batch. Error
@@ -160,16 +164,24 @@ def prepare_inference_features(instances: list[dict] | pd.DataFrame) -> pd.DataF
         raise InvalidInstances([
             {"index": None, "fields": [], "message": "instances must not be empty"}
         ])
+    null_allowed = {}
     try:
+        frame = normalize_columns(frame)
+        if lenient:
+            for column in IMPUTABLE_COLUMNS:
+                if column not in frame:          # chave ausente em todos os registos = nulo
+                    frame[column] = np.nan
+                null_allowed[column] = frame[column].isna()   # medido ANTES do to_numeric(coerce)
         frame = normalize_features(frame)
     except ValueError as error:
         raise InvalidInstances([{"index": None, "fields": [], "message": str(error)}]) from error
-    checks = feature_checks(frame)
+    checks = feature_checks(frame, null_allowed)
+    valid = pd.DataFrame(checks, index=frame.index).all(axis=1)
     errors = []
-    for position in np.flatnonzero(~valid_features(frame).to_numpy()):
+    for position in np.flatnonzero(~valid.to_numpy()):
         errors.append({
             "index": int(position),
-            "fields": [name for name, valid in checks.items() if not valid.iloc[position]],
+            "fields": [name for name, ok in checks.items() if not ok.iloc[position]],
         })
     if errors:
         raise InvalidInstances(errors)

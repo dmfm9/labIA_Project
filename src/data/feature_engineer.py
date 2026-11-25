@@ -18,6 +18,10 @@ import pandas as pd
 
 
 from data.features import build_features, BLOCKS
+import numpy as np
+from data.schema import prepare_inference_features
+
+IMPUTED_COLUMNS = ("CRSElapsedTime", "Distance")
 
 MIN_ROUTE_FLIGHTS = 10  # a median of a handful of flights is noise, and would make the diff always ~0
 
@@ -65,6 +69,7 @@ class FeatureEngineer:
                 raise ValueError(f"Unknown {kind} blocks: {', '.join(unknown)}. Available: {', '.join(available)}.")
         self.fitted_ = {block: STATEFUL_BLOCKS[block]() for block in self.stateful}
         self.is_fitted_ = False
+        self.imputer_ = None
 
     @classmethod
     def from_config(cls, path: str | Path) -> "FeatureEngineer":
@@ -78,9 +83,10 @@ class FeatureEngineer:
         return {"name": self.name, "stateless_blocks": list(self.blocks), "stateful_blocks": list(self.stateful)}
 
     def fit(self, X: pd.DataFrame) -> "FeatureEngineer":
-        """Learn from already-built stateless features (the output of build_features)."""
+        """Learn from already-built stateless features and fit the missing value imputer."""
         for block in self.fitted_.values():
             block.fit(X)
+        self.imputer_ = MissingValueImputer().fit(X)
         self.is_fitted_ = True
         return self
 
@@ -95,9 +101,43 @@ class FeatureEngineer:
 
     def features(self, raw: pd.DataFrame | list[dict]) -> pd.DataFrame:
         """Raw flight records in, model features out (the serving path)."""
-        return self.transform(build_features(raw, self.blocks))
-
+        imputer = getattr(self, "imputer_", None)      
+        if imputer is None:                            
+            return self.transform(build_features(raw, self.blocks))
+        frame = prepare_inference_features(raw, lenient=True)
+        frame, missing = imputer.transform(frame)
+        X = self.transform(build_features(frame, self.blocks))
+        if missing["CRSElapsedTime"].any() and "route_elapsed_diff" in X:
+            X.loc[missing["CRSElapsedTime"], "route_elapsed_diff"] = np.nan
+        return X
+    
     def fit_features(self, raw: pd.DataFrame | list[dict]) -> pd.DataFrame:
         """Fit on raw training records and return their features (the training path)."""
         X = build_features(raw, self.blocks)
         return self.fit(X).transform(X)
+    
+class MissingValueImputer:
+    """CRSElapsedTime / Distance nulos: mediana da rota -> rota inversa -> mediana global.
+    Tudo aprendido só com as linhas de treino."""
+
+    def fit(self, X: pd.DataFrame) -> "MissingValueImputer":
+        key = route_key(X)
+        self.tables_ = {c: X[c].groupby(key).median() for c in IMPUTED_COLUMNS}
+        self.global_ = {c: float(X[c].median()) for c in IMPUTED_COLUMNS}
+        return self
+
+    def transform(self, frame: pd.DataFrame) -> tuple[pd.DataFrame, dict[str, np.ndarray]]:
+        frame = frame.copy()
+        origin = frame["Origin"].astype(str).to_numpy()
+        dest = frame["Dest"].astype(str).to_numpy()
+        direct, reverse = pd.Series(origin + ">" + dest), pd.Series(dest + ">" + origin)
+        missing = {}
+        for column in IMPUTED_COLUMNS:
+            mask = frame[column].isna().to_numpy()
+            missing[column] = mask
+            if mask.any():
+                fill = (direct.map(self.tables_[column])
+                        .fillna(reverse.map(self.tables_[column]))
+                        .fillna(self.global_[column]).to_numpy())
+                frame.loc[mask, column] = fill[mask]
+        return frame, missing
