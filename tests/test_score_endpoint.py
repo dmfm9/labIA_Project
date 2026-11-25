@@ -38,10 +38,12 @@ class FakeResponse:
 
 def test_score_endpoint_preserves_ids_and_input_order_in_batches(monkeypatch):
     requests = []
+    sent_ids = []
 
     def fake_urlopen(request, timeout):
         requests.append((request, timeout))
         instances = json.loads(request.data)["instances"]
+        sent_ids.extend(row["record_id"] for row in instances)
         return FakeResponse({"classifications": ["on_time"] * len(instances)})
 
     monkeypatch.setattr(score_endpoint, "urlopen", fake_urlopen)
@@ -55,6 +57,7 @@ def test_score_endpoint_preserves_ids_and_input_order_in_batches(monkeypatch):
     assert result["record_id"].tolist() == ["flight-0", "flight-1", "flight-2"]
     assert result["prediction"].tolist() == ["on_time"] * 3
     assert len(requests) == 2
+    assert sent_ids == ["flight-0", "flight-1", "flight-2"]
     assert requests[0][0].full_url == "http://localhost:5000/classify"
     assert requests[0][1] == 30.0
 

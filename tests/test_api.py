@@ -1,5 +1,7 @@
 """HTTP contract tests for the prediction API."""
 
+import json
+
 import pytest
 
 from serving.app import create_app
@@ -114,3 +116,80 @@ def test_model_loading_failure_returns_503():
 
     assert response.status_code == 503
     assert response.get_json()["error"] == "model_unavailable"
+
+
+def test_classify_rejects_batches_above_configured_limit(fake_model):
+    client = create_app(model=fake_model, max_batch_size=1).test_client()
+
+    response = client.post("/classify", json={"instances": [flight(), flight()]})
+
+    assert response.status_code == 413
+    assert response.get_json()["error"] == "batch_too_large"
+
+
+def test_classify_rejects_request_bodies_above_configured_limit(fake_model):
+    client = create_app(model=fake_model, max_content_length=100).test_client()
+
+    response = client.post("/classify", json={"instances": [flight()]})
+
+    assert response.status_code == 413
+    assert response.get_json()["error"] == "request_too_large"
+
+
+def test_configured_prediction_log_saves_ids_inputs_and_predictions(tmp_path, fake_model):
+    log_path = tmp_path / "logs" / "predictions.jsonl"
+    client = create_app(model=fake_model, prediction_log_path=log_path).test_client()
+
+    response = client.post("/classify", json={
+        "instances": [flight(record_id="round-1-0"), flight(record_id="round-1-1")],
+    })
+
+    assert response.status_code == 200
+    assert response.get_json() == {"classifications": ["on_time", "severe_delay"]}
+    records = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines()]
+    assert [record["record_id"] for record in records] == ["round-1-0", "round-1-1"]
+    assert [record["prediction"] for record in records] == ["on_time", "severe_delay"]
+    assert records[0]["Origin"] == "JFK"
+
+
+def test_prediction_log_does_not_break_requests_without_ids(fake_model, tmp_path):
+    log_path = tmp_path / "predictions.jsonl"
+    client = create_app(model=fake_model, prediction_log_path=log_path).test_client()
+
+    response = client.post("/classify", json={"instances": [flight()]})
+
+    assert response.status_code == 200
+    assert response.get_json() == {"classifications": ["on_time"]}
+    assert not log_path.exists()
+    metrics = client.get("/metrics").get_data(as_text=True)
+    assert 'flight_api_prediction_log_skipped_total{reason="missing_record_id"} 1' in metrics
+
+
+def test_configured_prediction_log_requires_unique_record_ids(fake_model, tmp_path):
+    client = create_app(
+        model=fake_model,
+        prediction_log_path=tmp_path / "predictions.jsonl",
+    ).test_client()
+
+    response = client.post("/classify", json={
+        "instances": [flight(record_id="same"), flight(record_id="same")],
+    })
+
+    assert response.status_code == 422
+    assert response.get_json()["error"] == "duplicate_record_id"
+
+
+def test_metrics_endpoint_reports_requests_predictions_and_latency(fake_model):
+    client = create_app(model=fake_model).test_client()
+    client.post("/classify", json={"instances": [flight()]})
+    client.post("/classify", json={"instances": []})
+
+    response = client.get("/metrics")
+
+    assert response.status_code == 200
+    assert response.mimetype == "text/plain"
+    metrics = response.get_data(as_text=True)
+    assert 'flight_api_http_requests_total{route="classify",status="200"} 1' in metrics
+    assert 'flight_api_http_requests_total{route="classify",status="422"} 1' in metrics
+    assert 'flight_api_predictions_total{class="on_time"} 1' in metrics
+    assert "flight_api_request_duration_seconds_count{route=\"classify\"} 2" in metrics

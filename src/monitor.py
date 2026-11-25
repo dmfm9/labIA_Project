@@ -25,6 +25,8 @@ MISSING_CATEGORY = "<MISSING>"
 def read_frame(path: Path) -> pd.DataFrame:
     if path.suffix.lower() in {".parquet", ".pq"}:
         return pd.read_parquet(path)
+    if path.suffix.lower() in {".jsonl", ".ndjson"}:
+        return pd.read_json(path, lines=True)
     return pd.read_csv(path)
 
 

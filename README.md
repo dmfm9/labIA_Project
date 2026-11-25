@@ -381,6 +381,39 @@ docker run --rm -p 5000:8080 `
 Set the MLflow authentication variables as needed by the tracking server. Use
 the same `/health` and `/classify` requests above to test the container.
 
+### API request limits, metrics, and prediction logs
+
+The API defaults to a maximum request body of 1 MiB
+(`API_MAX_CONTENT_LENGTH=1048576`) and 1,000 flights per batch
+(`API_MAX_BATCH_SIZE=1000`). A typical flight record has eight short values
+plus repeated JSON field names, so 1,000 records should use a few hundred
+kilobytes. The 1 MiB body limit leaves room for payload variation; the separate
+row limit also bounds parsing and model work if records are unusually compact.
+These are conservative starting limits, not values prescribed by the evaluator.
+Confirm its maximum batch size before deployment and override either setting
+if needed. Requests above either limit return HTTP 413.
+
+The Prometheus-compatible `/metrics` endpoint reports request totals by route
+and status, request-duration histograms, predictions by class, failed model
+loads, and requests omitted from the prediction log. Scrape it from a trusted
+monitoring network; it is not an authenticated endpoint.
+
+To persist API predictions, mount a durable directory and set
+`PREDICTION_LOG_PATH`, for example through the deployment workflow's
+`SERVING_EXTRA_ARGS` variable:
+
+```text
+-v /var/lib/flight/logs:/app/logs -e PREDICTION_LOG_PATH=/app/logs/predictions.jsonl
+```
+
+The service writes one JSONL record per prediction only when that request
+includes a unique `record_id` for every instance. Requests without IDs still
+work, but are counted as skipped because their results cannot be reliably
+matched to delayed labels. `score_endpoint.py` sends the prepared data's IDs,
+and `monitor.py` can read the resulting JSONL file directly. Do not enable
+record logging if the evaluator's caller sends no IDs and cannot use the
+capture script.
+
 ## Data validation
 
 ```powershell

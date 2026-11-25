@@ -2,7 +2,7 @@ import pandas as pd
 import pytest
 
 from data.schema import FEATURE_COLUMNS
-from monitor import monitor_round
+from monitor import monitor_round, read_frame
 
 
 def flights():
@@ -95,3 +95,17 @@ def test_duplicate_prediction_ids_are_rejected():
 
     with pytest.raises(ValueError, match="duplicate record_id"):
         monitor_round(flights(), predictions)
+
+
+def test_jsonl_prediction_ledger_can_be_monitored(tmp_path):
+    baseline = flights()
+    predictions = predictions_for(baseline)
+    path = tmp_path / "predictions.jsonl"
+    predictions.assign(timestamp="2025-01-01T00:00:00Z").to_json(
+        path, orient="records", lines=True,
+    )
+
+    report = monitor_round(baseline, read_frame(path))
+
+    assert report["prediction_rows"] == len(baseline)
+    assert report["performance"] is None

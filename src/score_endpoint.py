@@ -72,7 +72,7 @@ def score_endpoint(
     for start in range(0, len(source), batch_size):
         batch = source.iloc[start:start + batch_size]
         # Pandas' JSON conversion normalizes NumPy scalar values for the API payload.
-        rows = json.loads(batch.loc[:, list(FEATURE_COLUMNS)].to_json(orient="records"))
+        rows = json.loads(batch.loc[:, ["record_id", *FEATURE_COLUMNS]].to_json(orient="records"))
         predictions.extend(classify_batch(endpoint, rows, timeout))
 
     source["prediction"] = predictions
