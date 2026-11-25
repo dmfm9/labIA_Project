@@ -11,7 +11,7 @@ from pathlib import Path
 import mlflow
 import optuna
 
-from cv import CV_EXPERIMENT, cross_validate, load_frame
+from labIA_Project.feature_analysis.cv import CV_EXPERIMENT, cross_validate, load_frame
 from train_lightgbm import base_params
 from utils import experiment_name
 

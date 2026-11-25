@@ -1,0 +1,5 @@
+candidate_group,macro_f1,diff_vs_baseline,approved_gain
+scheduled_speed,0.405291303609703,0.0006351798932078823,False
+historical_target_encoding,0.4045604119403283,-9.571177616679583e-05,False
+all_candidates_combined,0.3954000213175323,-0.009256102398962796,False
+route_combined,0.39492550659448433,-0.009730617122010787,False

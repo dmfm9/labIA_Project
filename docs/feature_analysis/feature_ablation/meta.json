@@ -1,0 +1,23 @@
+{
+  "step": "C",
+  "model": "lightgbm",
+  "feature_builder": "build_features (previous generation; confirmed with FeatureEngineer in cv.py)",
+  "train_rows": 1000003,
+  "val_rows": 1738087,
+  "sample": 1000000,
+  "val_sample": 0,
+  "seed": 42,
+  "class_weight": "balanced",
+  "n_estimators": 800,
+  "early_stopping_rounds": 30,
+  "params": {
+    "objective": "multiclass",
+    "n_estimators": 800,
+    "learning_rate": 0.1,
+    "num_leaves": 63,
+    "class_weight": "balanced",
+    "random_state": 42,
+    "n_jobs": -1
+  },
+  "params_file": null
+}

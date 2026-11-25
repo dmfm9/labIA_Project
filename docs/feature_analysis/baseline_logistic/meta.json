@@ -1,0 +1,12 @@
+{
+  "step": "B",
+  "model": "logistic_regression",
+  "note": "Logistic baseline: intentionally different model; data aligned with A/C/D.",
+  "train_rows": 1000003,
+  "val_rows": 1738087,
+  "sample": 1000000,
+  "seed": 42,
+  "min_count": 500,
+  "class_weight": "balanced",
+  "val_sample": 0
+}

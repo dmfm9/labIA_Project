@@ -1,33 +1,33 @@
-# Large or local-only files never go into the build context.
+# Version control and CI/CD
 .git/
 .github/
+.dvc/
+*.dvc
+
+# Virtual environments and Python caches
 .venv/
 venv/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+**/*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Heavy datasets and local artifacts
 dataset/
 data/
+2022/
+2023/
 mlruns/
 mlartifacts/
 mlflow.db
 outputs/
 *.parquet
 *.pdf
-**/__pycache__/
-**/*.egg-info/
-.pytest_cache/
+
+# Tests and OS files
+tests/
 .DS_Store
-.git
-.github
-.venv
-venv
-__pycache__
-*.py[cod]
-.pytest_cache
-.coverage
-htmlcov
-dataset
-data
-2022
-2023
-*.parquet
-*.pdf
-tests

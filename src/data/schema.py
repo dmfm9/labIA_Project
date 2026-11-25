@@ -168,6 +168,10 @@ def prepare_inference_features(
     try:
         frame = normalize_columns(frame)
         if lenient:
+            for column, unknown in (("Reporting_Airline", "ZZ"), ("Origin", "UNK"), ("Dest", "UNK")):
+                if column in frame:
+                    blank = frame[column].isna() | frame[column].astype("string").str.strip().eq("")
+                    frame.loc[blank, column] = unknown
             for column in IMPUTABLE_COLUMNS:
                 if column not in frame:          # chave ausente em todos os registos = nulo
                     frame[column] = np.nan

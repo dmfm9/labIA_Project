@@ -1,0 +1,4 @@
+feature_set,macro_f1_mean,macro_f1_std,delta_vs_reference,delta_per_fold,recall_severe_mean,log_loss_mean,verdict
+baseline_old_params,0.3906,0.0149,0.0000,+0.0000 +0.0000 +0.0000,0.2848,0.9101,reference
+final_old_params,0.4005,0.0125,0.0099,+0.0132 +0.0091 +0.0074,0.2308,0.8622,KEEP
+final_trial18_params,0.4003,0.0129,0.0097,+0.0133 +0.0073 +0.0085,0.2407,0.8648,KEEP

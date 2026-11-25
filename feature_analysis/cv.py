@@ -1,19 +1,29 @@
+
 """Expanding-window time-split cross-validation for the flight-delay models.
 
-Reads train.parquet + validation.parquet only (never test.parquet) and slices them by
-FlightDate into chronological folds. Everything that is learned (categories, class
-weights, route medians) is fitted on each fold's training rows alone.
+Reads train.parquet + validation.parquet only (never test.parquet) and splits them by
+FlightDate into chronological folds. All learned components (categories, class
+weights, route medians) are fitted using each fold's training rows only.
 
-    python src/cv.py --feature-set baseline --sample 1000000 --val-sample 500000
-    python src/cv.py --params-file config/lightgbm_best_params.json
+    python feature_analysis/cv.py --feature-set baseline --sample 1000000 --val-sample 500000
+    python feature_analysis/cv.py --params-file config/lightgbm_best_params.json
+
+In addition to MLflow, the report is also saved to docs/feature_analysis/cv/<feature_set>/.
 """
 
 import argparse
 import json
+import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+# Allows the script to run from feature_analysis/ without installing the project:
+# cv.py and ablation.py depend on modules located in src/ (train_lightgbm, utils, data.*).
+SRC = Path(__file__).resolve().parents[1] / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
 
 import lightgbm as lgb
 import mlflow
@@ -28,7 +38,7 @@ from utils import CLASS_INDEX, evaluate, experiment_name, fix_categories
 
 CV_EXPERIMENT = "flight-delay-cv"
 TRAIN_START = pd.Timestamp("2022-01-01")
-TEST_START = pd.Timestamp(DEFAULT_TEST_START)  # the CV must never reach this date
+TEST_START = pd.Timestamp(DEFAULT_TEST_START)  # Cross-validation must never reach this date
 
 
 @dataclass(frozen=True)
@@ -44,7 +54,8 @@ FOLDS = (
     Fold("summer", pd.Timestamp("2023-07-01"), pd.Timestamp("2023-10-01")),
 )
 
-# Metrics summarised across folds: name -> extractor from utils.evaluate() output.
+
+# Metrics summarized across folds: name -> extractor from utils.evaluate() output.
 METRICS = {
     "macro_f1": lambda r: r["macro_f1"],
     "recall_severe_delay": lambda r: r["per_class"]["severe_delay"]["recall"],
@@ -56,7 +67,7 @@ METRICS = {
 }
 
 
-#  Feature sets 
+# Feature sets
 
 FeatureFn = Callable[[pd.DataFrame, pd.DataFrame], tuple[pd.DataFrame, pd.DataFrame]]
 
@@ -65,24 +76,24 @@ FEATURE_SET_CONFIG = Path(__file__).resolve().parents[1] / "config" / "feature_s
 
 
 def engineered_features(blocks: tuple[str, ...] = (), stateful: tuple[str, ...] = ()) -> FeatureFn:
-    """Same code path as serving: a FeatureEngineer fitted on the fold's training rows only."""
+    """Uses the same code path as serving: a FeatureEngineer fitted only on the fold's training rows."""
     def make(train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
         engineer = FeatureEngineer(blocks=blocks, stateful=stateful)
         X_train = engineer.fit_features(train.loc[:, list(FEATURE_COLUMNS)])
         X_val = engineer.features(val.loc[:, list(FEATURE_COLUMNS)])
-        fix_categories(X_train, X_val)  # categories come from the fold's training rows only
+        fix_categories(X_train, X_val)  # Categories are derived only from the fold's training rows
         return X_train, X_val
     return make
 
 
 def configured_features(train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """The feature set pinned in config/feature_set.json, i.e. exactly what production uses."""
+    """Uses the feature set specified in config/feature_set.json, exactly as in production."""
     engineer = FeatureEngineer.from_config(FEATURE_SET_CONFIG)
     return engineered_features(engineer.blocks, engineer.stateful)(train, val)
 
 
-# Ablation candidates. Dropped after evaluation (kept in MLflow and in the report, not here):
-# geometry (gain within noise), traffic and delay_rate (no gain over route).
+# Ablation candidates. Excluded after evaluation (retained in MLflow and the report, not here):
+# geometry (gain within noise), traffic and delay_rate (no improvement over route).
 FEATURE_SETS: dict[str, FeatureFn] = {
     "baseline": engineered_features(),
     "calendar": engineered_features(("calendar",)),
@@ -96,17 +107,17 @@ FEATURE_SETS: dict[str, FeatureFn] = {
 }
 
 
-#  Data 
+# Data
 
 def load_frame(data_dir: Path) -> tuple[pd.DataFrame, pd.Series]:
-    """Raw train + validation rows and their parsed dates. The test split is never read."""
+    """Loads raw training and validation rows and parses their dates. The test split is never read."""
     columns = [*FEATURE_COLUMNS, TARGET_COLUMN]
     parts = [pq.read_table(Path(data_dir) / f"{name}.parquet", columns=columns).to_pandas()
              for name in ("train", "validation")]
     frame = pd.concat(parts, ignore_index=True)
     dates = pd.to_datetime(frame["FlightDate"], format="%Y-%m-%d")
     if dates.max() >= TEST_START:
-        raise ValueError(f"Found flights on or after {TEST_START:%Y-%m-%d}; the test period must stay untouched.")
+        raise ValueError(f"Found flights on or after {TEST_START:%Y-%m-%d}; the test period must remain untouched.")
     return frame, dates
 
 
@@ -114,14 +125,14 @@ def subsample(frame: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
     return frame.sample(n=n, random_state=seed) if n and n < len(frame) else frame
 
 
-#  One fold 
+# One fold
 
 def run_fold(frame, dates, fold: Fold, params: dict, make_features: FeatureFn,
              sample: int, val_sample: int, seed: int = 42) -> dict:
     train = frame[(dates >= TRAIN_START) & (dates < fold.val_start)]
     val = frame[(dates >= fold.val_start) & (dates < fold.val_end)]
     if train.empty or val.empty:
-        raise ValueError(f"Fold {fold.name} has an empty train or validation period.")
+        raise ValueError(f"Fold {fold.name} has an empty training or validation period.")
     train, val = subsample(train, sample, seed), subsample(val, val_sample, seed)
 
     X_train, X_val = make_features(train, val)
@@ -130,7 +141,7 @@ def run_fold(frame, dates, fold: Fold, params: dict, make_features: FeatureFn,
 
     model = lgb.LGBMClassifier(**params)
     started = time.perf_counter()
-    # Early stopping on the fold's own validation is slightly optimistic, equally for every candidate.
+    # Early stopping on the fold's own validation set is slightly optimistic, but applied equally to every candidate.
     model.fit(X_train, y_train, eval_set=[(X_val, y_val)],
               callbacks=[lgb.early_stopping(30, verbose=False)])
     seconds = time.perf_counter() - started
@@ -146,7 +157,7 @@ def run_fold(frame, dates, fold: Fold, params: dict, make_features: FeatureFn,
 
 
 def summarize(results: list[dict]) -> dict:
-    """Mean, std, worst fold and per-fold values for every tracked metric."""
+    """Calculates the mean, standard deviation, worst fold, and per-fold values for each tracked metric."""
     summary = {}
     for name, extract in METRICS.items():
         values = np.array([extract(r["evaluation"]) for r in results], dtype=float)
@@ -168,7 +179,29 @@ def print_summary(feature_set: str, results: list[dict], summary: dict) -> None:
         print(f"  {name}: mean {s['mean']:.4f} ± {s['std']:.4f} (worst fold {s['worst']:.4f})")
 
 
-#  Cross-validation of one feature set 
+def save_report(report: dict, output_dir: Path) -> Path:
+    """Saves cv_report.json and a summary.md alongside the other study results."""
+    run_dir = output_dir / str(report["feature_set"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+    payload = json.loads(json.dumps(report, default=float))
+    (run_dir / "cv_report.json").write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    lines = [f"# CV (expanding window) — feature set '{report['feature_set']}'", "",
+             f"- MLflow run: `{report['run_id']}`", "", "## Metric summary", ""]
+    for name, s in report["summary"].items():
+        lines.append(f"- **{name}**: mean {s['mean']:.4f} ± {s['std']:.4f} (worst {s['worst']:.4f})")
+    lines += ["", "## Folds", "",
+              "| fold | train rows | val rows | macro-F1 | severe recall | log-loss |",
+              "| --- | --- | --- | --- | --- | --- |"]
+    for r in report["folds"]:
+        e = r["evaluation"]
+        lines.append(f"| {r['fold']} | {r['train_rows']:,} | {r['val_rows']:,} | {e['macro_f1']:.4f} "
+                     f"| {e['per_class']['severe_delay']['recall']:.4f} | {e['log_loss']:.4f} |")
+    (run_dir / "resumo.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return run_dir
+
+
+# Cross-validation of one feature set
 
 def cross_validate(
     frame,
@@ -182,7 +215,7 @@ def cross_validate(
     make_features: FeatureFn | None = None,
     run_name: str | None = None
 ) -> dict:
-    """Run every fold for one feature set and log it to MLflow."""
+    """Runs every fold for one feature set and logs the results to MLflow."""
 
     if make_features is None:
         make_features = FEATURE_SETS[feature_set]
@@ -266,18 +299,20 @@ def cv_params(class_weight: str, n_estimators: int, params_file: Path | None) ->
     return params
 
 
-#  Command line 
+# Command line
 
 def main(argv: list[str] | None = None) -> dict:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
     parser.add_argument("--feature-set", choices=sorted(FEATURE_SETS), default="baseline")
-    parser.add_argument("--sample", type=int, default=1_000_000, help="Training rows per fold; 0 uses all.")
-    parser.add_argument("--val-sample", type=int, default=500_000, help="Validation rows per fold; 0 uses all.")
+    parser.add_argument("--sample", type=int, default=1_000_000, help="Training rows per fold; 0 uses all rows.")
+    parser.add_argument("--val-sample", type=int, default=500_000, help="Validation rows per fold; 0 uses all rows.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
     parser.add_argument("--n-estimators", type=int, default=800)
-    parser.add_argument("--params-file", type=Path, help="JSON of LightGBM parameters.")
+    parser.add_argument("--params-file", type=Path, help="JSON file containing LightGBM parameters.")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output-dir", type=Path, default=Path("docs/feature_analysis/cv"),
+                        help="Local directory for cv_report.json and summary.md (in addition to MLflow).")
     args = parser.parse_args(argv)
 
     params = cv_params(args.class_weight, args.n_estimators, args.params_file)
@@ -286,6 +321,8 @@ def main(argv: list[str] | None = None) -> dict:
     report = cross_validate(frame, dates, args.feature_set, params, args.sample, args.val_sample,
                             args.seed, args.params_file)
     print_summary(args.feature_set, report["folds"], report["summary"])
+    run_dir = save_report(report, args.output_dir)
+    print(f"\nLocal report saved to {run_dir.resolve()}")
     return report
 
 

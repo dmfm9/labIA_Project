@@ -1,0 +1,17 @@
+{
+  "split": "train",
+  "rows": 1000003,
+  "sample": 1000000,
+  "seed": 42,
+  "bins": 10,
+  "min_count": 500,
+  "compare": [
+    "2022-H1",
+    "2023-H1"
+  ],
+  "overall_pct": {
+    "on_time": 78.54226437320688,
+    "moderate_delay": 14.282757151728545,
+    "severe_delay": 7.1749784750645755
+  }
+}
