@@ -94,6 +94,19 @@ def configured_features(train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.Data
 
 # Ablation candidates. Excluded after evaluation (retained in MLflow and the report, not here):
 # geometry (gain within noise), traffic and delay_rate (no improvement over route).
+ARRIVAL_COLUMNS = ["arrival_minutes", "arrival_sin", "arrival_cos"]
+
+
+def without(columns: list[str], make: FeatureFn) -> FeatureFn:
+    """Mesmas features que `make`, removendo as colunas indicadas."""
+    def wrapped(train: pd.DataFrame, val: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+        X_train, X_val = make(train, val)
+        return X_train.drop(columns=columns), X_val.drop(columns=columns)
+    return wrapped
+
+
+# Ablation candidates. Excluded after evaluation (retained in MLflow and the report, not here):
+# geometry (gain within noise), traffic and delay_rate (no improvement over route).
 FEATURE_SETS: dict[str, FeatureFn] = {
     "baseline": engineered_features(),
     "calendar": engineered_features(("calendar",)),
@@ -104,6 +117,7 @@ FEATURE_SETS: dict[str, FeatureFn] = {
     "calendar_route": engineered_features(("calendar",), ("route",)),
     "plus_route": engineered_features(("calendar", "geometry"), ("route",)),
     "final": configured_features,
+    "final_no_arrival": without(ARRIVAL_COLUMNS, configured_features),
 }
 
 

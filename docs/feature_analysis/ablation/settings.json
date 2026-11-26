@@ -1,50 +1,22 @@
 {
-  "source": "cv.py logs",
-  "experiment": "flight-delay-cv",
-  "reference": "baseline",
-  "sets": ["final"],
+  "reference": "final",
+  "sets": [
+    "final_no_arrival"
+  ],
   "sample": 1000000,
   "val_sample": 500000,
   "seed": 42,
   "class_weight": "balanced",
   "n_estimators": 800,
-  "early_stopping_rounds": 30,
+  "params_file": null,
   "noise_floor": 0.002,
   "folds": [
     "winter: 2023-01-01..2023-04-01",
     "spring: 2023-04-01..2023-07-01",
     "summer: 2023-07-01..2023-10-01"
   ],
-  "runs": [
-    {
-      "run_label": "baseline_default",
-      "feature_set": "baseline",
-      "params_file": null,
-      "exported_to": "docs/feature_analises/cv/baseline_default/cv_report.json"
-    },
-    {
-      "run_label": "final_default",
-      "feature_set": "final",
-      "params_file": null,
-      "exported_to": "docs/feature_analises/cv/final_default/cv_report.json"
-    },
-    {
-      "run_label": "baseline_old_params",
-      "feature_set": "baseline",
-      "params_file": "config/lightgbm_old_params.json",
-      "exported_to": "docs/feature_analises/cv/baseline_old_params/cv_report.json"
-    },
-    {
-      "run_label": "final_old_params",
-      "feature_set": "final",
-      "params_file": "config/lightgbm_old_params.json",
-      "exported_to": "docs/feature_analises/cv/final_old_params/cv_report.json"
-    },
-    {
-      "run_label": "final_trial18_params",
-      "feature_set": "final",
-      "params_file": "config/trial18_params.json",
-      "exported_to": "docs/feature_analises/cv/final_trial18_params/cv_report.json"
-    }
-  ]
+  "mlflow_run_ids": {
+    "final": "d81e0416c628463ca49c45ae0a0f503d",
+    "final_no_arrival": "c90639bafb33441eb139ffe69535e947"
+  }
 }
