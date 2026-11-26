@@ -219,6 +219,31 @@ def test_delayed_labels_are_joined_by_request_id_and_survive_restart(fake_model,
     assert retry.get_json() == {"status": "received"}
 
 
+def test_reused_request_id_accepts_retries_but_rejects_different_instances(
+    fake_model, tmp_path,
+):
+    client = create_app(
+        model=fake_model,
+        prediction_ledger_path=tmp_path / "prediction_ledger.sqlite3",
+    ).test_client()
+    request_payload = {
+        "request_id": "retry-round",
+        "mode": "live",
+        "instances": [flight()],
+    }
+
+    assert client.post("/classify", json=request_payload).status_code == 200
+    assert client.post("/classify", json=request_payload).status_code == 200
+    changed_payload = {
+        **request_payload,
+        "instances": [flight(Dest="SFO")],
+    }
+    conflict = client.post("/classify", json=changed_payload)
+
+    assert conflict.status_code == 409
+    assert conflict.get_json()["error"] == "request_id_conflict"
+
+
 def test_prediction_ledger_uses_configured_path(fake_model, tmp_path, monkeypatch):
     database = tmp_path / "persistent" / "prediction_ledger.sqlite3"
     monkeypatch.setenv("PREDICTION_LEDGER_DB_PATH", str(database))

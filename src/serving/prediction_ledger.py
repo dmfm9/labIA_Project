@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -58,6 +59,14 @@ class PredictionLedger:
         classifications: list[str],
     ) -> None:
         serialized_instances = self._serialize(instances)
+        instance_fingerprint = self._serialize({
+            "_prediction_ledger": {
+                "count": len(instances),
+                "sha256": hashlib.sha256(
+                    serialized_instances.encode("utf-8")
+                ).hexdigest(),
+            },
+        })
         serialized_classifications = self._serialize(classifications)
         with self._lock:
             connection = self._connect()
@@ -72,8 +81,13 @@ class PredictionLedger:
                         (request_id,),
                     ).fetchone()
                     if existing is not None:
-                        if existing != (
-                            mode, serialized_instances, serialized_classifications,
+                        stored_mode, stored_instances, stored_classifications = existing
+                        if (
+                            stored_mode != mode
+                            or stored_instances not in (
+                                serialized_instances, instance_fingerprint,
+                            )
+                            or stored_classifications != serialized_classifications
                         ):
                             raise LedgerConflict(
                                 "request_id was already used for different predictions."
@@ -88,7 +102,7 @@ class PredictionLedger:
                         (
                             request_id,
                             mode,
-                            serialized_instances,
+                            instance_fingerprint,
                             serialized_classifications,
                             datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                         ),
@@ -123,7 +137,24 @@ class PredictionLedger:
 
                     stored_mode, instances_json, classifications_json, old_labels, old_outcomes = row
                     classifications = json.loads(classifications_json)
-                    instance_count = len(json.loads(instances_json))
+                    stored_instances = json.loads(instances_json)
+                    if isinstance(stored_instances, list):
+                        instance_count = len(stored_instances)
+                    else:
+                        metadata = (
+                            stored_instances.get("_prediction_ledger")
+                            if isinstance(stored_instances, dict)
+                            else None
+                        )
+                        if (
+                            not isinstance(metadata, dict)
+                            or not isinstance(metadata.get("count"), int)
+                            or metadata["count"] < 0
+                        ):
+                            raise sqlite3.DatabaseError(
+                                "Stored prediction metadata is invalid."
+                            )
+                        instance_count = metadata["count"]
                     if stored_mode != mode:
                         raise LedgerConflict("mode does not match the original request.")
                     if len(labels) != instance_count or len(classifications) != instance_count:
