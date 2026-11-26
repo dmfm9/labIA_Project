@@ -1,6 +1,7 @@
 """HTTP contract tests for the prediction API."""
 
 import json
+import sqlite3
 
 import pytest
 
@@ -179,6 +180,131 @@ def test_configured_prediction_log_requires_unique_record_ids(fake_model, tmp_pa
 
     assert response.status_code == 422
     assert response.get_json()["error"] == "duplicate_record_id"
+
+
+def test_delayed_labels_are_joined_by_request_id_and_survive_restart(fake_model, tmp_path):
+    database = tmp_path / "prediction_ledger.sqlite3"
+    client = create_app(
+        model=fake_model,
+        prediction_ledger_path=database,
+    ).test_client()
+    request_payload = {
+        "request_id": "round-1",
+        "mode": "sandbox",
+        "instances": [flight(), flight(Origin="QQQ")],
+    }
+
+    classified = client.post("/classify", json=request_payload)
+
+    assert classified.status_code == 200
+    assert classified.get_json() == {"classifications": ["on_time", "severe_delay"]}
+
+    labels_payload = {
+        "request_id": "round-1",
+        "mode": "sandbox",
+        "labels": ["on_time", "moderate_delay"],
+        "outcomes": [{"ARR_DELAY": -5.0}, {"ARR_DELAY": 20.0}],
+    }
+    labels_response = client.post("/labels", json=labels_payload)
+
+    assert labels_response.status_code == 200
+    assert labels_response.get_json() == {"status": "received"}
+
+    restarted_client = create_app(
+        model=fake_model,
+        prediction_ledger_path=database,
+    ).test_client()
+    retry = restarted_client.post("/labels", json=labels_payload)
+
+    assert retry.status_code == 200
+    assert retry.get_json() == {"status": "received"}
+
+
+def test_delayed_labels_for_unknown_request_are_retryable(fake_model, tmp_path):
+    client = create_app(
+        model=fake_model,
+        prediction_ledger_path=tmp_path / "prediction_ledger.sqlite3",
+    ).test_client()
+
+    response = client.post("/labels", json={
+        "request_id": "not-seen",
+        "mode": "live",
+        "labels": ["on_time"],
+        "outcomes": [{"ARR_DELAY": 0.0}],
+    })
+
+    assert response.status_code == 503
+    assert response.get_json()["error"] == "prediction_not_found"
+
+
+def test_delayed_labels_must_match_prediction_batch(fake_model, tmp_path):
+    client = create_app(
+        model=fake_model,
+        prediction_ledger_path=tmp_path / "prediction_ledger.sqlite3",
+    ).test_client()
+    client.post("/classify", json={
+        "request_id": "round-2",
+        "mode": "live",
+        "instances": [flight()],
+    })
+
+    response = client.post("/labels", json={
+        "request_id": "round-2",
+        "mode": "live",
+        "labels": ["on_time", "severe_delay"],
+        "outcomes": [{"ARR_DELAY": 0.0}, {"ARR_DELAY": 75.0}],
+    })
+
+    assert response.status_code == 409
+    assert response.get_json()["error"] == "label_request_conflict"
+
+
+def test_prediction_ledger_migrates_pending_requests_from_legacy_store(fake_model, tmp_path):
+    database = tmp_path / "prediction_ledger.sqlite3"
+    with sqlite3.connect(database) as connection:
+        connection.execute(
+            """
+            CREATE TABLE leaderboard_requests (
+                request_id TEXT PRIMARY KEY,
+                mode TEXT NOT NULL,
+                instances_json TEXT NOT NULL,
+                classifications_json TEXT NOT NULL,
+                labels_json TEXT,
+                outcomes_json TEXT,
+                created_at TEXT NOT NULL,
+                labels_received_at TEXT
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO leaderboard_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "pending-request",
+                "live",
+                json.dumps([flight()]),
+                json.dumps(["on_time"]),
+                None,
+                None,
+                "2026-11-26T00:00:00+00:00",
+                None,
+            ),
+        )
+    client = create_app(
+        model=fake_model,
+        prediction_ledger_path=database,
+    ).test_client()
+
+    response = client.post("/labels", json={
+        "request_id": "pending-request",
+        "mode": "live",
+        "labels": ["on_time"],
+        "outcomes": [{"ARR_DELAY": 0.0}],
+    })
+
+    assert response.status_code == 200
+    assert response.get_json() == {"status": "received"}
 
 
 def test_metrics_endpoint_reports_requests_predictions_and_latency(fake_model):

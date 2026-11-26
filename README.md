@@ -155,11 +155,14 @@ The dataset also retains nullable `Flight_Number_Reporting_Airline` (positive in
 
 Each record can be traced back to its source through `source_file` (relative CSV path), `source_row` (zero-based record index before exclusions), and `record_id` (source SHA-256 followed by a colon and the row index). These fields are separate from model inputs.
 
-The assignment illustrates `FL_DATE` but does not define the complete evaluation payload. Supported aliases do not establish field availability in that payload.
+The project assignment illustrates `FL_DATE` but does not list every field an
+inference client may send. Supported aliases define accepted field names; they
+do not guarantee that every caller supplies each field.
 
 ### Fields of the /classify contract
 
-The evaluator's payload has 36 BTS fields. The API ignores extra fields.
+The external flight payload may contain 36 BTS fields. The API ignores fields
+it does not need.
 
 | Group | Fields | Use |
 | --- | --- | --- |
@@ -216,9 +219,9 @@ test that pins it (`tests/test_feature_engineer.py`).
 
 ## Missing and unseen values at serving
 
-Training discards invalid rows, but the evaluator may send nulls. The API uses
-`prepare_inference_features(..., lenient=True)`; training and validation keep
-the strict mode.
+Training discards invalid rows, but inference requests may contain nulls. The
+API uses `prepare_inference_features(..., lenient=True)`; training and
+validation keep the strict mode.
 
 | Field | Policy |
 | --- | --- |
@@ -534,9 +537,9 @@ The API defaults to a maximum request body of 1 MiB
 plus repeated JSON field names, so 1,000 records should use a few hundred
 kilobytes. The 1 MiB body limit leaves room for payload variation; the separate
 row limit also bounds parsing and model work if records are unusually compact.
-These are conservative starting limits, not values prescribed by the evaluator.
-Confirm its maximum batch size before deployment and override either setting
-if needed. Requests above either limit return HTTP 413.
+These are conservative starting limits, not values fixed by the API contract.
+Confirm the caller's maximum batch size before deployment and override either
+setting if needed. Requests above either limit return HTTP 413.
 
 The Prometheus-compatible `/metrics` endpoint reports request totals by route
 and status, request-duration histograms, predictions by class, failed model
@@ -555,10 +558,8 @@ The service writes one JSONL record per prediction (timestamp, `record_id`,
 inputs, and prediction) only when that request includes a unique `record_id`
 for every instance. Writes are protected by a lock. Requests without IDs still
 work, but are counted as skipped because their results cannot be reliably
-matched to delayed labels. `score_endpoint.py` sends the prepared data's IDs,
-and `monitor.py` can read the resulting JSONL file directly. Do not enable
-record logging if the evaluator's caller sends no IDs and cannot use the
-capture script.
+matched by this JSONL log. `score_endpoint.py` sends the prepared data's IDs,
+and `monitor.py` can read the resulting JSONL file directly.
 
 ## Data validation
 
@@ -620,7 +621,19 @@ accumulate across promotions. Every promotion and rejection is recorded as
 tags on the model version, including who, when, from which alias, in which
 workflow run, and why the gate passed.
 
-## Monitoring future evaluation rounds
+## Monitoring future rounds
+
+Some callers deliver outcomes asynchronously rather than using the file-based
+capture below. For those requests, `/classify` accepts an optional `request_id`
+and `mode` (`live` or `sandbox`), and `/labels` receives the matching labels
+and post-flight outcomes. The API stores each request's original instances
+and predictions in a SQLite ledger, joins later deliveries by `request_id`,
+and responds to successful deliveries with `{"status":"received"}`. Set
+`PREDICTION_LEDGER_DB_PATH` to a file on a durable mounted volume, such as
+`/app/logs/prediction_ledger.sqlite3` in the mounted directory configured
+above. Unknown request IDs receive HTTP 503 so the caller can retry; identical
+duplicate deliveries are acknowledged safely. The `mode` field keeps separate
+streams isolated.
 
 Capture predictions from the deployed endpoint before labels are released.
 The prepared round must retain its stable `record_id`; the capture command
