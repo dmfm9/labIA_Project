@@ -1,0 +1,154 @@
+"""Persistence for predictions and their delayed outcomes."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+
+class RequestNotFound(Exception):
+    """A delayed outcome arrived for an unknown request."""
+
+
+class LedgerConflict(Exception):
+    """A request ID was reused with inconsistent data."""
+
+
+class PredictionLedger:
+    def __init__(self, path: str | Path):
+        self.path = Path(path)
+        self._lock = threading.Lock()
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path, timeout=30)
+        try:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS prediction_requests (
+                    request_id TEXT PRIMARY KEY,
+                    mode TEXT NOT NULL,
+                    instances_json TEXT NOT NULL,
+                    classifications_json TEXT NOT NULL,
+                    labels_json TEXT,
+                    outcomes_json TEXT,
+                    created_at TEXT NOT NULL,
+                    labels_received_at TEXT
+                )
+                """
+            )
+            return connection
+        except sqlite3.Error:
+            connection.close()
+            raise
+
+    @staticmethod
+    def _serialize(value: Any) -> str:
+        return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+    def record_predictions(
+        self,
+        request_id: str,
+        mode: str,
+        instances: list[dict[str, Any]],
+        classifications: list[str],
+    ) -> None:
+        serialized_instances = self._serialize(instances)
+        serialized_classifications = self._serialize(classifications)
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    existing = connection.execute(
+                        """
+                        SELECT mode, instances_json, classifications_json
+                        FROM prediction_requests
+                        WHERE request_id = ?
+                        """,
+                        (request_id,),
+                    ).fetchone()
+                    if existing is not None:
+                        if existing != (
+                            mode, serialized_instances, serialized_classifications,
+                        ):
+                            raise LedgerConflict(
+                                "request_id was already used for different predictions."
+                            )
+                        return
+                    connection.execute(
+                        """
+                        INSERT INTO prediction_requests (
+                            request_id, mode, instances_json, classifications_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?)
+                        """,
+                        (
+                            request_id,
+                            mode,
+                            serialized_instances,
+                            serialized_classifications,
+                            datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                        ),
+                    )
+            finally:
+                connection.close()
+
+    def record_labels(
+        self,
+        request_id: str,
+        mode: str,
+        labels: list[str],
+        outcomes: list[dict[str, Any]],
+    ) -> list[str]:
+        serialized_labels = self._serialize(labels)
+        serialized_outcomes = self._serialize(outcomes)
+        with self._lock:
+            connection = self._connect()
+            try:
+                with connection:
+                    row = connection.execute(
+                        """
+                        SELECT mode, instances_json, classifications_json,
+                               labels_json, outcomes_json
+                        FROM prediction_requests
+                        WHERE request_id = ?
+                        """,
+                        (request_id,),
+                    ).fetchone()
+                    if row is None:
+                        raise RequestNotFound(request_id)
+
+                    stored_mode, instances_json, classifications_json, old_labels, old_outcomes = row
+                    classifications = json.loads(classifications_json)
+                    instance_count = len(json.loads(instances_json))
+                    if stored_mode != mode:
+                        raise LedgerConflict("mode does not match the original request.")
+                    if len(labels) != instance_count or len(classifications) != instance_count:
+                        raise LedgerConflict(
+                            "labels and outcomes must match the original request size."
+                        )
+                    if old_labels is not None:
+                        if old_labels != serialized_labels or old_outcomes != serialized_outcomes:
+                            raise LedgerConflict(
+                                "request_id already has different labels or outcomes."
+                            )
+                        return classifications
+                    connection.execute(
+                        """
+                        UPDATE prediction_requests
+                        SET labels_json = ?, outcomes_json = ?, labels_received_at = ?
+                        WHERE request_id = ?
+                        """,
+                        (
+                            serialized_labels,
+                            serialized_outcomes,
+                            datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                            request_id,
+                        ),
+                    )
+                    return classifications
+            finally:
+                connection.close()

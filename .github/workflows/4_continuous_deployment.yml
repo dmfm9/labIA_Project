@@ -29,6 +29,8 @@ env:
   MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
   MLFLOW_MODEL_NAME: ${{ vars.MLFLOW_MODEL_NAME || 'flight-delay-model' }}
   PROD_PORT: ${{ vars.PROD_PORT || '9000' }}
+  PROD_DATA_DIR: ${{ vars.PROD_DATA_DIR || '/var/lib/flight-serving' }}
+  PREDICTION_LEDGER_DB_PATH: /app/data/prediction_ledger.sqlite3
   # Argumentos extra do docker run (ex: volume dos logs de predição para a monitorização):
   #   -v /var/lib/flight/logs:/app/logs
   SERVING_EXTRA_ARGS: ${{ vars.SERVING_EXTRA_ARGS }}
@@ -81,11 +83,13 @@ jobs:
           docker run -d --name serving-prod \
             --restart unless-stopped \
             -p "$PROD_PORT":8080 \
+            -v "$PROD_DATA_DIR:/app/data" \
             -e MLFLOW_TRACKING_URI \
             -e MLFLOW_TRACKING_USERNAME \
             -e MLFLOW_TRACKING_PASSWORD \
             -e MLFLOW_MODEL_NAME \
             -e MODEL_ALIAS \
+            -e PREDICTION_LEDGER_DB_PATH \
             $SERVING_EXTRA_ARGS \
             "$IMAGE:$SHA"
 

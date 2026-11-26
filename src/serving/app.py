@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
+import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -16,12 +16,14 @@ from flask import Flask, Response, g, jsonify, request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from data.schema import CLASS_NAMES, InvalidInstances, prepare_inference_features
+from serving.metrics import ApiMetrics
+from serving.prediction_ledger import LedgerConflict, PredictionLedger, RequestNotFound
 
 RETRY_SECONDS = 15  # minimum interval between model loading attempts
 STRING_COLUMNS = ["FlightDate", "Reporting_Airline", "Origin", "Dest"]
 DEFAULT_MAX_CONTENT_LENGTH = 1024 * 1024
 DEFAULT_MAX_BATCH_SIZE = 1000
-METRIC_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
+EVALUATION_MODES = ("live", "sandbox")
 
 
 def _positive_int_setting(name: str, override: int | None, default: int) -> int:
@@ -33,102 +35,6 @@ def _positive_int_setting(name: str, override: int | None, default: int) -> int:
     if value < 1:
         raise ValueError(f"{name} must be a positive integer.")
     return value
-
-
-class ApiMetrics:
-    """Small in-process Prometheus exposition for the single-worker serving container."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._requests: Counter[tuple[str, int]] = Counter()
-        self._duration_buckets: Counter[tuple[str, float]] = Counter()
-        self._duration_count: Counter[str] = Counter()
-        self._duration_sum: Counter[str] = Counter()
-        self._predictions: Counter[str] = Counter()
-        self._prediction_log_skipped: Counter[str] = Counter()
-        self._model_load_failures = 0
-
-    def observe_request(self, route: str, status: int, duration: float) -> None:
-        with self._lock:
-            self._requests[(route, status)] += 1
-            self._duration_count[route] += 1
-            self._duration_sum[route] += duration
-            for boundary in METRIC_BUCKETS:
-                if duration <= boundary:
-                    self._duration_buckets[(route, boundary)] += 1
-
-    def observe_predictions(self, predictions: list[str]) -> None:
-        with self._lock:
-            self._predictions.update(predictions)
-
-    def observe_model_load_failure(self) -> None:
-        with self._lock:
-            self._model_load_failures += 1
-
-    def observe_prediction_log_skipped(self, reason: str) -> None:
-        with self._lock:
-            self._prediction_log_skipped[reason] += 1
-
-    def render(self) -> str:
-        with self._lock:
-            requests = self._requests.copy()
-            duration_buckets = self._duration_buckets.copy()
-            duration_count = self._duration_count.copy()
-            duration_sum = self._duration_sum.copy()
-            predictions = self._predictions.copy()
-            prediction_log_skipped = self._prediction_log_skipped.copy()
-            load_failures = self._model_load_failures
-
-        lines = [
-            "# HELP flight_api_http_requests_total Total HTTP requests handled.",
-            "# TYPE flight_api_http_requests_total counter",
-        ]
-        for (route, status), count in sorted(requests.items()):
-            lines.append(
-                f'flight_api_http_requests_total{{route="{route}",status="{status}"}} {count}'
-            )
-        lines += [
-            "# HELP flight_api_request_duration_seconds HTTP request duration in seconds.",
-            "# TYPE flight_api_request_duration_seconds histogram",
-        ]
-        for route in sorted(duration_count):
-            for boundary in METRIC_BUCKETS:
-                count = duration_buckets[(route, boundary)]
-                lines.append(
-                    f'flight_api_request_duration_seconds_bucket{{route="{route}",le="{boundary:g}"}} {count}'
-                )
-            lines.append(
-                f'flight_api_request_duration_seconds_bucket{{route="{route}",le="+Inf"}} '
-                f'{duration_count[route]}'
-            )
-            lines.append(
-                f'flight_api_request_duration_seconds_sum{{route="{route}"}} {duration_sum[route]:.9f}'
-            )
-            lines.append(
-                f'flight_api_request_duration_seconds_count{{route="{route}"}} {duration_count[route]}'
-            )
-        lines += [
-            "# HELP flight_api_predictions_total Predictions returned by class.",
-            "# TYPE flight_api_predictions_total counter",
-        ]
-        for name in CLASS_NAMES:
-            lines.append(
-                f'flight_api_predictions_total{{class="{name}"}} {predictions[name]}'
-            )
-        lines += [
-            "# HELP flight_api_prediction_log_skipped_total Requests omitted from the prediction ledger.",
-            "# TYPE flight_api_prediction_log_skipped_total counter",
-        ]
-        for reason, count in sorted(prediction_log_skipped.items()):
-            lines.append(
-                f'flight_api_prediction_log_skipped_total{{reason="{reason}"}} {count}'
-            )
-        lines += [
-            "# HELP flight_api_model_load_failures_total Failed model load attempts.",
-            "# TYPE flight_api_model_load_failures_total counter",
-            f"flight_api_model_load_failures_total {load_failures}",
-        ]
-        return "\n".join(lines) + "\n"
 
 
 def model_uri_from_env() -> str | None:
@@ -163,6 +69,7 @@ def create_app(
     max_content_length: int | None = None,
     max_batch_size: int | None = None,
     prediction_log_path: str | Path | None = None,
+    prediction_ledger_path: str | Path | None = None,
 ) -> Flask:
     app = Flask(__name__)
     max_content_length = _positive_int_setting(
@@ -174,6 +81,12 @@ def create_app(
     app.config["MAX_CONTENT_LENGTH"] = max_content_length
     log_path = prediction_log_path or os.getenv("PREDICTION_LOG_PATH")
     log_path = Path(log_path) if log_path else None
+    ledger_path = (
+        prediction_ledger_path
+        or os.getenv("PREDICTION_LEDGER_DB_PATH")
+        or "prediction_ledger.sqlite3"
+    )
+    prediction_ledger = PredictionLedger(ledger_path)
     metrics = ApiMetrics()
     prediction_log_lock = threading.Lock()
     state: dict[str, Any] = {"model": model, "last_attempt": float("-inf")}
@@ -262,6 +175,21 @@ def create_app(
                 [{"index": None, "fields": ["instances"], "message": "missing or malformed"}],
             )
         raw_instances = payload["instances"]
+        request_id = payload.get("request_id")
+        mode = payload.get("mode")
+        if request_id is not None and (
+            not isinstance(request_id, str) or not request_id.strip()
+        ):
+            return _error(422, "invalid_request_id", "request_id must be a non-empty string.")
+        if mode is not None and (
+            not isinstance(mode, str) or mode not in EVALUATION_MODES
+        ):
+            return _error(422, "invalid_mode", 'mode must be "live" or "sandbox".')
+        if request_id is not None and mode is None:
+            return _error(
+                422, "invalid_mode",
+                'mode is required when request_id is supplied; use "live" or "sandbox".',
+            )
         if isinstance(raw_instances, list) and len(raw_instances) > max_batch_size:
             return _error(
                 413,
@@ -311,6 +239,26 @@ def create_app(
             app.logger.error("Model returned an invalid prediction response.")
             return _error(500, "invalid_model_response", "The model returned invalid predictions.")
 
+        if request_id is not None:
+            try:
+                prediction_ledger.record_predictions(
+                    request_id.strip(), mode, raw_instances, predictions,
+                )
+            except LedgerConflict as error:
+                return _error(409, "request_id_conflict", str(error))
+            except (OSError, sqlite3.Error):
+                app.logger.exception("Prediction ledger write failed.")
+                return _error(
+                    500, "prediction_ledger_failed",
+                    "Predictions could not be saved for delayed-label matching.",
+                )
+            except (TypeError, ValueError):
+                app.logger.exception("Prediction ledger serialization failed.")
+                return _error(
+                    500, "prediction_ledger_failed",
+                    "Predictions could not be serialized for delayed-label matching.",
+                )
+
         if record_ids is not None:
             try:
                 write_predictions(instances, record_ids, predictions)
@@ -319,6 +267,71 @@ def create_app(
                 return _error(500, "prediction_logging_failed", "Predictions could not be saved.")
         metrics.observe_predictions(predictions)
         return jsonify({"classifications": predictions})
+
+    @app.post("/labels")
+    def labels():
+        if not request.is_json:
+            return _error(415, "unsupported_media_type", "Content-Type must be application/json.")
+
+        payload = request.get_json()
+        if not isinstance(payload, dict):
+            return _error(422, "invalid_labels", "Body must be a JSON object.")
+
+        request_id = payload.get("request_id")
+        mode = payload.get("mode")
+        raw_labels = payload.get("labels")
+        outcomes = payload.get("outcomes")
+        if not isinstance(request_id, str) or not request_id.strip():
+            return _error(422, "invalid_request_id", "request_id must be a non-empty string.")
+        if not isinstance(mode, str) or mode not in EVALUATION_MODES:
+            return _error(422, "invalid_mode", 'mode must be "live" or "sandbox".')
+        if not isinstance(raw_labels, list) or not isinstance(outcomes, list):
+            return _error(
+                422, "invalid_labels",
+                "Body must contain labels and outcomes arrays.",
+            )
+        if len(raw_labels) > max_batch_size:
+            return _error(
+                413, "batch_too_large",
+                f"Batch contains {len(raw_labels)} labels; maximum is {max_batch_size}.",
+            )
+        if (
+            not raw_labels
+            or any(label not in CLASS_NAMES for label in raw_labels)
+            or len(outcomes) != len(raw_labels)
+            or any(not isinstance(outcome, dict) for outcome in outcomes)
+        ):
+            return _error(
+                422, "invalid_labels",
+                "Each label must be a known class and have one corresponding outcome object.",
+            )
+
+        try:
+            classifications = prediction_ledger.record_labels(
+                request_id.strip(), mode, raw_labels, outcomes,
+            )
+        except RequestNotFound:
+            return _error(
+                503, "prediction_not_found",
+                "No stored classification exists for this request_id; retry the delivery later.",
+            )
+        except LedgerConflict as error:
+            return _error(409, "label_request_conflict", str(error))
+        except (OSError, sqlite3.Error):
+            app.logger.exception("Delayed-label ledger write failed.")
+            return _error(500, "label_ledger_failed", "Labels could not be saved.")
+        except (TypeError, ValueError):
+            app.logger.exception("Delayed-label serialization failed.")
+            return _error(422, "invalid_labels", "Labels and outcomes must contain valid JSON values.")
+
+        accuracy = sum(
+            predicted == actual for predicted, actual in zip(classifications, raw_labels)
+        ) / len(raw_labels)
+        app.logger.info(
+            "Delayed labels received: request_id=%s mode=%s flights=%d accuracy=%.4f",
+            request_id.strip(), mode, len(raw_labels), accuracy,
+        )
+        return jsonify({"status": "received"})
 
     return app
 
