@@ -168,12 +168,7 @@ The evaluator's payload has 36 BTS fields. The API ignores extra fields.
 | Redundant fields | e.g. departure/arrival time blocks, `DISTANCE_GROUP`, airport/city/state IDs and names, WAC codes | Not used |
 | Other fields | Remaining payload fields | Not used |
 
-The remaining fields were discarded during feature selection because they are
-redundant: each one is derived from, or fully determined by, the eight model
-inputs, and adding them did not improve cross-validated macro-F1 (see
-`docs/feature_analysis/` and the `flight-delay-cv` experiment in MLflow).
-Fields that are only known after departure are never used, since the assignment
-allows only pre-departure information.
+The remaining payload fields were excluded from the prepared dataset (`ARROW_SCHEMA`) because they are deterministic transformations or discretizations of the eight model inputs (`Quarter`, `DepTimeBlk`, `ArrTimeBlk`, `DistanceGroup`), or aggregate geographic codes (`OriginWac`, `DestWac`, `CityMarketID`, `AirportID`) that map functionally from `Origin` and `Dest`—which LightGBM already groups natively by gradient at each split. Post-departure fields are never used.
 
 ## Shared preprocessing
 

@@ -1,0 +1,30 @@
+{
+  "reference": "calendar_route",
+  "sets": [
+    "baseline",
+    "calendar",
+    "geometry",
+    "plus_route",
+    "final_no_arrival"
+  ],
+  "sample": 1000000,
+  "val_sample": 500000,
+  "seed": 42,
+  "class_weight": "balanced",
+  "n_estimators": 800,
+  "params_file": null,
+  "noise_floor": 0.002,
+  "folds": [
+    "winter: 2023-01-01..2023-04-01",
+    "spring: 2023-04-01..2023-07-01",
+    "summer: 2023-07-01..2023-10-01"
+  ],
+  "mlflow_run_ids": {
+    "calendar_route": "0feb517b5461448f9949ed39f0ad832a",
+    "baseline": "caeb6f220ca0491686ccdce02fb771b5",
+    "calendar": "f86b4212ea294290a2c865d352f23bd2",
+    "geometry": "9d4aa072988f49ae89945be617b4d324",
+    "plus_route": "e4f880f7bc8a4f939c8ed0bf19e81fbc",
+    "final_no_arrival": "752bcb8808444d83ac9b9add1ce914f3"
+  }
+}
