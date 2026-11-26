@@ -46,6 +46,8 @@ python feature_analysis/export_mlflow_reports.py   # Exports previous MLflow run
 
 ## Established Conclusions (Summary)
 
-- Retained: `route`, `calendar`.
-- Discarded: `geometry`, `traffic`, `delay_rate`, `arrival` (see `ablation/`).
+- Retained: `route`, `calendar`, `arrival`.
+- Discarded: `geometry`, `traffic`, `delay_rate` (see `ablation/`).
+- The `arrival` group (`arrival_minutes`, `arrival_sin`, `arrival_cos`) had a neutral impact at Step C (Δ = +0.0007) and was confirmed via paired ablation in Time-Split CV (`final` vs. `final_no_arrival`, Δ = -0.00001; verdict: `inconclusive` given the noise of ±0.002), and was therefore retained in the final set of 18 features.
+- Partial blocks (`baseline` and `calendar`): Evaluated against `calendar_route` in `ablation_sets/`, `baseline` suffers severe degradation (`DROP`, Δ = -0.0085) and `calendar` loses performance across all three seasons (Δ = -0.0016, `inconclusive`, worsening log-loss from 0.9298 to 0.9373), confirming the usefulness of combining `calendar` and `route`.
 - To be confirmed with seeds 7 and 123: conclusions within the noise floor (±0.002 macro-F1).

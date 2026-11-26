@@ -128,9 +128,26 @@ use.
 
 ## Features and inference
 
-`src/data/schema.py` defines the columns, classes, aliases, and validation
-rules. The eight fields above are the model inputs; only information available
-before departure is used.
+Each record can be traced back to its source through `source_file` (relative CSV path), `source_row` (zero-based record index before exclusions), and `record_id` (source SHA-256 followed by a colon and the row index). These fields are separate from model inputs.
+
+The assignment illustrates `FL_DATE` but does not define the complete evaluation payload. Supported aliases do not establish field availability in that payload.
+
+### Fields of the /classify contract
+
+The evaluator's payload has 36 BTS fields. The API ignores extra fields.
+
+| Group | Fields | Use |
+| --- | --- | --- |
+| Model inputs (8) | `FlightDate`, `Reporting_Airline`, `Origin`, `Dest`, `CRSDepTime`, `CRSArrTime`, `CRSElapsedTime`, `Distance` | Used by all models |
+| Stored as metadata (3) | Flight number, `OriginState`, `DestState` | Kept in the prepared data, not used as features |
+| Redundant fields | e.g. departure/arrival time blocks, `DISTANCE_GROUP`, airport/city/state IDs and names, WAC codes | Not used |
+| Other fields | Remaining payload fields | Not used |
+
+The remaining payload fields were excluded from the prepared dataset (`ARROW_SCHEMA`) because they are deterministic transformations or discretizations of the eight model inputs (`Quarter`, `DepTimeBlk`, `ArrTimeBlk`, `DistanceGroup`), or aggregate geographic codes (`OriginWac`, `DestWac`, `CityMarketID`, `AirportID`) that map functionally from `Origin` and `Dest`—which LightGBM already groups natively by gradient at each split. Post-departure fields are never used.
+
+## Shared preprocessing
+
+`src/data/schema.py` defines `FEATURE_COLUMNS`, `CLASS_NAMES`, schemas, aliases, and validation rules.
 
 ```python
 from data.schema import FEATURE_COLUMNS, TARGET_COLUMN

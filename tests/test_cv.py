@@ -21,12 +21,17 @@ def test_load_frame_rejects_flights_from_the_test_period(cv_dir):
     with pytest.raises(ValueError, match="test period"):
         load_frame(cv_dir)
 
-
 def test_cv_runs_all_folds_without_looking_at_the_future(cv_dir, tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", (tmp_path / "mlruns").as_uri())
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "test-cv")
 
-    report = main(["--data-dir", str(cv_dir), "--sample", "0", "--val-sample", "0", "--n-estimators", "30"])
+    report = main([
+        "--data-dir", str(cv_dir),
+        "--sample", "0",
+        "--val-sample", "0",
+        "--n-estimators", "30",
+        "--output-dir", str(tmp_path / "cv_out"),
+    ])
 
     assert [f["fold"] for f in report["folds"]] == [f.name for f in FOLDS]
     for fold in report["folds"]:
@@ -45,8 +50,14 @@ def test_ablation_compares_every_set_against_the_baseline(cv_dir, tmp_path, monk
     monkeypatch.setenv("MLFLOW_TRACKING_URI", (tmp_path / "mlruns").as_uri())
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "test-ablation")
 
-    reports = ablation_main(["--data-dir", str(cv_dir), "--sets", "calendar", "geometry",
-                             "--sample", "0", "--val-sample", "0", "--n-estimators", "30"])
+    reports = ablation_main([
+        "--data-dir", str(cv_dir),
+        "--sets", "calendar", "geometry",
+        "--sample", "0",
+        "--val-sample", "0",
+        "--n-estimators", "30",
+        "--output-dir", str(tmp_path / "ablation_out"),
+    ])
 
     assert list(reports) == ["baseline", "calendar", "geometry"]
     # Same rows in every fold for every set: the comparison is paired.
