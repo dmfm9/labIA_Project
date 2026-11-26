@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
 import json
+import os
 import sqlite3
 import threading
 import time
 from collections.abc import Callable
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -17,177 +16,14 @@ from flask import Flask, Response, g, jsonify, request
 from werkzeug.exceptions import BadRequest, RequestEntityTooLarge
 
 from data.schema import CLASS_NAMES, InvalidInstances, prepare_inference_features
+from serving.metrics import ApiMetrics
+from serving.prediction_ledger import LedgerConflict, PredictionLedger, RequestNotFound
 
 RETRY_SECONDS = 15  # minimum interval between model loading attempts
 STRING_COLUMNS = ["FlightDate", "Reporting_Airline", "Origin", "Dest"]
 DEFAULT_MAX_CONTENT_LENGTH = 1024 * 1024
 DEFAULT_MAX_BATCH_SIZE = 1000
-METRIC_BUCKETS = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0)
 EVALUATION_MODES = ("live", "sandbox")
-
-
-class EvaluationRequestNotFound(Exception):
-    """Delayed labels arrived for an unknown request ID."""
-
-
-class EvaluationConflict(Exception):
-    """A request ID was reused with inconsistent evaluation data."""
-
-
-class PredictionLedger:
-    """Persist predictions and delayed labels for later evaluation."""
-
-    def __init__(self, path: str | Path):
-        self.path = Path(path)
-        self._lock = threading.Lock()
-
-    def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=30)
-        try:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS prediction_requests (
-                    request_id TEXT PRIMARY KEY,
-                    mode TEXT NOT NULL,
-                    instances_json TEXT NOT NULL,
-                    classifications_json TEXT NOT NULL,
-                    labels_json TEXT,
-                    outcomes_json TEXT,
-                    created_at TEXT NOT NULL,
-                    labels_received_at TEXT
-                )
-                """
-            )
-            legacy_table = connection.execute(
-                """
-                SELECT 1 FROM sqlite_master
-                WHERE type = 'table' AND name = 'leaderboard_requests'
-                """
-            ).fetchone()
-            if legacy_table is not None:
-                connection.execute(
-                    """
-                    INSERT OR IGNORE INTO prediction_requests (
-                        request_id, mode, instances_json, classifications_json,
-                        labels_json, outcomes_json, created_at, labels_received_at
-                    )
-                    SELECT request_id, mode, instances_json, classifications_json,
-                           labels_json, outcomes_json, created_at, labels_received_at
-                    FROM leaderboard_requests
-                    """
-                )
-            return connection
-        except sqlite3.Error:
-            connection.close()
-            raise
-
-    @staticmethod
-    def _serialize(value: Any) -> str:
-        return json.dumps(value, separators=(",", ":"), allow_nan=False)
-
-    def record_predictions(
-        self,
-        request_id: str,
-        mode: str,
-        instances: list[dict[str, Any]],
-        classifications: list[str],
-    ) -> None:
-        serialized_instances = self._serialize(instances)
-        serialized_classifications = self._serialize(classifications)
-        with self._lock:
-            connection = self._connect()
-            try:
-                with connection:
-                    existing = connection.execute(
-                        """
-                        SELECT mode, instances_json, classifications_json
-                        FROM prediction_requests
-                        WHERE request_id = ?
-                        """,
-                        (request_id,),
-                    ).fetchone()
-                    if existing is not None:
-                        if existing != (
-                            mode, serialized_instances, serialized_classifications,
-                        ):
-                            raise EvaluationConflict(
-                                "request_id was already used for different predictions."
-                            )
-                        return
-                    connection.execute(
-                        """
-                        INSERT INTO prediction_requests (
-                            request_id, mode, instances_json, classifications_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?)
-                        """,
-                        (
-                            request_id,
-                            mode,
-                            serialized_instances,
-                            serialized_classifications,
-                            datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                        ),
-                    )
-            finally:
-                connection.close()
-
-    def record_labels(
-        self,
-        request_id: str,
-        mode: str,
-        labels: list[str],
-        outcomes: list[dict[str, Any]],
-    ) -> list[str]:
-        serialized_labels = self._serialize(labels)
-        serialized_outcomes = self._serialize(outcomes)
-        with self._lock:
-            connection = self._connect()
-            try:
-                with connection:
-                    row = connection.execute(
-                        """
-                        SELECT mode, instances_json, classifications_json,
-                               labels_json, outcomes_json
-                        FROM prediction_requests
-                        WHERE request_id = ?
-                        """,
-                        (request_id,),
-                    ).fetchone()
-                    if row is None:
-                        raise EvaluationRequestNotFound(request_id)
-
-                    stored_mode, instances_json, classifications_json, old_labels, old_outcomes = row
-                    classifications = json.loads(classifications_json)
-                    instance_count = len(json.loads(instances_json))
-                    if stored_mode != mode:
-                        raise EvaluationConflict("mode does not match the original request.")
-                    if len(labels) != instance_count or len(classifications) != instance_count:
-                        raise EvaluationConflict(
-                            "labels and outcomes must match the original request size."
-                        )
-                    if old_labels is not None:
-                        if old_labels != serialized_labels or old_outcomes != serialized_outcomes:
-                            raise EvaluationConflict(
-                                "request_id already has different labels or outcomes."
-                            )
-                        return classifications
-                    connection.execute(
-                        """
-                        UPDATE prediction_requests
-                        SET labels_json = ?, outcomes_json = ?, labels_received_at = ?
-                        WHERE request_id = ?
-                        """,
-                        (
-                            serialized_labels,
-                            serialized_outcomes,
-                            datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                            request_id,
-                        ),
-                    )
-                    return classifications
-            finally:
-                connection.close()
 
 
 def _positive_int_setting(name: str, override: int | None, default: int) -> int:
@@ -199,102 +35,6 @@ def _positive_int_setting(name: str, override: int | None, default: int) -> int:
     if value < 1:
         raise ValueError(f"{name} must be a positive integer.")
     return value
-
-
-class ApiMetrics:
-    """Small in-process Prometheus exposition for the single-worker serving container."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._requests: Counter[tuple[str, int]] = Counter()
-        self._duration_buckets: Counter[tuple[str, float]] = Counter()
-        self._duration_count: Counter[str] = Counter()
-        self._duration_sum: Counter[str] = Counter()
-        self._predictions: Counter[str] = Counter()
-        self._prediction_log_skipped: Counter[str] = Counter()
-        self._model_load_failures = 0
-
-    def observe_request(self, route: str, status: int, duration: float) -> None:
-        with self._lock:
-            self._requests[(route, status)] += 1
-            self._duration_count[route] += 1
-            self._duration_sum[route] += duration
-            for boundary in METRIC_BUCKETS:
-                if duration <= boundary:
-                    self._duration_buckets[(route, boundary)] += 1
-
-    def observe_predictions(self, predictions: list[str]) -> None:
-        with self._lock:
-            self._predictions.update(predictions)
-
-    def observe_model_load_failure(self) -> None:
-        with self._lock:
-            self._model_load_failures += 1
-
-    def observe_prediction_log_skipped(self, reason: str) -> None:
-        with self._lock:
-            self._prediction_log_skipped[reason] += 1
-
-    def render(self) -> str:
-        with self._lock:
-            requests = self._requests.copy()
-            duration_buckets = self._duration_buckets.copy()
-            duration_count = self._duration_count.copy()
-            duration_sum = self._duration_sum.copy()
-            predictions = self._predictions.copy()
-            prediction_log_skipped = self._prediction_log_skipped.copy()
-            load_failures = self._model_load_failures
-
-        lines = [
-            "# HELP flight_api_http_requests_total Total HTTP requests handled.",
-            "# TYPE flight_api_http_requests_total counter",
-        ]
-        for (route, status), count in sorted(requests.items()):
-            lines.append(
-                f'flight_api_http_requests_total{{route="{route}",status="{status}"}} {count}'
-            )
-        lines += [
-            "# HELP flight_api_request_duration_seconds HTTP request duration in seconds.",
-            "# TYPE flight_api_request_duration_seconds histogram",
-        ]
-        for route in sorted(duration_count):
-            for boundary in METRIC_BUCKETS:
-                count = duration_buckets[(route, boundary)]
-                lines.append(
-                    f'flight_api_request_duration_seconds_bucket{{route="{route}",le="{boundary:g}"}} {count}'
-                )
-            lines.append(
-                f'flight_api_request_duration_seconds_bucket{{route="{route}",le="+Inf"}} '
-                f'{duration_count[route]}'
-            )
-            lines.append(
-                f'flight_api_request_duration_seconds_sum{{route="{route}"}} {duration_sum[route]:.9f}'
-            )
-            lines.append(
-                f'flight_api_request_duration_seconds_count{{route="{route}"}} {duration_count[route]}'
-            )
-        lines += [
-            "# HELP flight_api_predictions_total Predictions returned by class.",
-            "# TYPE flight_api_predictions_total counter",
-        ]
-        for name in CLASS_NAMES:
-            lines.append(
-                f'flight_api_predictions_total{{class="{name}"}} {predictions[name]}'
-            )
-        lines += [
-            "# HELP flight_api_prediction_log_skipped_total Requests omitted from the prediction ledger.",
-            "# TYPE flight_api_prediction_log_skipped_total counter",
-        ]
-        for reason, count in sorted(prediction_log_skipped.items()):
-            lines.append(
-                f'flight_api_prediction_log_skipped_total{{reason="{reason}"}} {count}'
-            )
-        lines += [
-            "# HELP flight_api_model_load_failures_total Failed model load attempts.",
-            "# TYPE flight_api_model_load_failures_total counter",
-            f"flight_api_model_load_failures_total {load_failures}",
-        ]
-        return "\n".join(lines) + "\n"
 
 
 def model_uri_from_env() -> str | None:
@@ -344,7 +84,6 @@ def create_app(
     ledger_path = (
         prediction_ledger_path
         or os.getenv("PREDICTION_LEDGER_DB_PATH")
-        or os.getenv("LEADERBOARD_DB_PATH")
         or "prediction_ledger.sqlite3"
     )
     prediction_ledger = PredictionLedger(ledger_path)
@@ -505,7 +244,7 @@ def create_app(
                 prediction_ledger.record_predictions(
                     request_id.strip(), mode, raw_instances, predictions,
                 )
-            except EvaluationConflict as error:
+            except LedgerConflict as error:
                 return _error(409, "request_id_conflict", str(error))
             except (OSError, sqlite3.Error):
                 app.logger.exception("Prediction ledger write failed.")
@@ -544,7 +283,7 @@ def create_app(
         outcomes = payload.get("outcomes")
         if not isinstance(request_id, str) or not request_id.strip():
             return _error(422, "invalid_request_id", "request_id must be a non-empty string.")
-        if         not isinstance(mode, str) or mode not in EVALUATION_MODES:
+        if not isinstance(mode, str) or mode not in EVALUATION_MODES:
             return _error(422, "invalid_mode", 'mode must be "live" or "sandbox".')
         if not isinstance(raw_labels, list) or not isinstance(outcomes, list):
             return _error(
@@ -571,12 +310,12 @@ def create_app(
             classifications = prediction_ledger.record_labels(
                 request_id.strip(), mode, raw_labels, outcomes,
             )
-        except EvaluationRequestNotFound:
+        except RequestNotFound:
             return _error(
                 503, "prediction_not_found",
                 "No stored classification exists for this request_id; retry the delivery later.",
             )
-        except EvaluationConflict as error:
+        except LedgerConflict as error:
             return _error(409, "label_request_conflict", str(error))
         except (OSError, sqlite3.Error):
             app.logger.exception("Delayed-label ledger write failed.")
