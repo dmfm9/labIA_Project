@@ -54,6 +54,12 @@ def load_model(model_uri: str | None = None) -> Any:
     import mlflow
     return mlflow.pyfunc.load_model(uri)
 
+def make_predictor(model: Any) -> Callable[[Any], Any]:
+    """ Usa predict_prepared se o modelo o tiver; senão o predict normal """
+    try:
+        return model.unwrap_python_model().predict_prepared
+    except Exception:
+        return lambda frame: model.predict(frame.astype({c: object for c in STRING_COLUMNS}))
 
 def _error(status: int, error: str, message: str, details: list[dict[str, Any]] | None = None):
     body: dict[str, Any] = {"error": error, "message": message}
@@ -89,7 +95,11 @@ def create_app(
     prediction_ledger = PredictionLedger(ledger_path)
     metrics = ApiMetrics()
     prediction_log_lock = threading.Lock()
-    state: dict[str, Any] = {"model": model, "last_attempt": float("-inf")}
+    state: dict[str, Any] = {
+        "model": model,
+        "predict": make_predictor(model) if model is not None else None,
+        "last_attempt": float("-inf"),
+    }
     lock = threading.Lock()
 
     @app.before_request
@@ -113,7 +123,9 @@ def create_app(
             if state["model"] is None and time.monotonic() - state["last_attempt"] >= RETRY_SECONDS:
                 state["last_attempt"] = time.monotonic()
                 try:
-                    state["model"] = model_loader()
+                    loaded = model_loader()
+                    state["predict"] = make_predictor(loaded)
+                    state["model"] = loaded
                     app.logger.info("Model loaded.")
                 except Exception:
                     metrics.observe_model_load_failure()
@@ -229,11 +241,11 @@ def create_app(
             return _error(503, "model_unavailable", "Prediction model is unavailable.")
 
         try:
-            predictions = current.predict(instances.astype({c: object for c in STRING_COLUMNS}))
+            predictions = state["predict"](instances)
         except Exception:
             app.logger.exception("Prediction failed.")
             return _error(500, "prediction_failed", "The model could not classify the flights.")
-
+        
         predictions = [str(p) for p in predictions]
         if len(predictions) != len(instances) or any(p not in CLASS_NAMES for p in predictions):
             app.logger.error("Model returned an invalid prediction response.")

@@ -12,7 +12,7 @@ import lightgbm as lgb
 from sklearn.ensemble import RandomForestClassifier
 
 from data.feature_engineer import FeatureEngineer
-from data.features import build_features
+from data.features import build_features, build_features_from_validated
 from data.schema import CLASS_NAMES
 
 
@@ -32,8 +32,7 @@ class DelayModel(mlflow.pyfunc.PythonModel):
         self.categories = categories  # learned from training records only
         self.engineer = engineer      # fitted on training records only
 
-    def _features(self, model_input: pd.DataFrame) -> pd.DataFrame:
-        # Models logged before the FeatureEngineer existed have no engineer: keep serving them.
+    def _features(self, model_input: list[dict] | pd.DataFrame) -> pd.DataFrame:
         engineer = getattr(self, "engineer", None)
         if engineer is None:
             return build_features(model_input)
@@ -44,30 +43,54 @@ class DelayModel(mlflow.pyfunc.PythonModel):
             X[col] = pd.Categorical(X[col], categories=cats)  # unseen codes become missing
         return X
 
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
+    def _features_from_validated(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Builds features from an already validated DataFrame."""
+        engineer = getattr(self, "engineer", None)
+        if engineer is None:
+            return build_features_from_validated(frame)
+        return engineer.features_from_validated(frame)
+
+
+    def _score(self, X: pd.DataFrame) -> np.ndarray:
+        """Computes prediction probabilities."""
         raise NotImplementedError
 
-    def predict(self, context, model_input: pd.DataFrame, params=None) -> np.ndarray:
-        return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
+
+    def predict_proba(self, model_input: list[dict] | pd.DataFrame) -> np.ndarray:
+        """Validates input data and returns prediction probabilities."""
+        return self._score(self._features(model_input))
 
 
+    def predict_proba_prepared(self, prepared: pd.DataFrame) -> np.ndarray:
+        """Returns prediction probabilities for already validated data."""
+        return self._score(self._features_from_validated(prepared))
+
+
+    def predict_prepared(self, prepared: pd.DataFrame) -> np.ndarray:
+        """Returns predictions for already validated data."""
+        return np.asarray(CLASS_NAMES)[self.predict_proba_prepared(prepared).argmax(axis=1)]
+
+
+    def predict(self, context, model_input, params=None):
+            """Returns predictions for the given input data."""
+            return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
+    
 class LightGBMDelayModel(DelayModel):
     def __init__(self, booster: lgb.Booster, categories: dict[str, list[str]], engineer: FeatureEngineer):
         super().__init__(categories, engineer)
         self.booster = booster
 
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        return self.booster.predict(self._with_categories(self._features(model_input)))
+    def _score(self, X: pd.DataFrame) -> np.ndarray:
+        return self.booster.predict(self._with_categories(X))
 
 
 class XGBDelayModel(DelayModel):
     def __init__(self, booster: xgb.Booster, categories: dict[str, list[str]], engineer: FeatureEngineer):
         super().__init__(categories, engineer)
-        self.booster = booster  # already cut at the best iteration
+        self.booster = booster
 
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        X = self._with_categories(self._features(model_input))
-        return self.booster.predict(xgb.DMatrix(X, enable_categorical=True))
+    def _score(self, X: pd.DataFrame) -> np.ndarray:
+        return self.booster.predict(xgb.DMatrix(self._with_categories(X), enable_categorical=True))
 
 
 class RandomForestDelayModel(DelayModel):
@@ -75,5 +98,5 @@ class RandomForestDelayModel(DelayModel):
         super().__init__(categories, engineer)
         self.forest = forest
 
-    def predict_proba(self, model_input: pd.DataFrame) -> np.ndarray:
-        return self.forest.predict_proba(to_codes(self._features(model_input), self.categories))
+    def _score(self, X: pd.DataFrame) -> np.ndarray:
+        return self.forest.predict_proba(to_codes(X, self.categories))

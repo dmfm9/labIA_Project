@@ -8,6 +8,7 @@ from data.features import build_features
 from data.quality import candidate_duplicate_flights
 from data.schema import FEATURE_COLUMNS, InvalidInstances, normalize_columns, prepare_inference_features
 from prepare_data import clean_chunk
+from data.features import BLOCKS, build_features, build_features_from_validated
 
 
 def instance(**changes):
@@ -137,3 +138,20 @@ def test_duplicate_review_uses_flight_identity_and_retains_all_matches():
 
     assert candidates["record_id"].tolist() == ["first", "candidate"]
     assert len(records) == 5
+
+def test_validated_path_matches_public_path():
+    all_blocks = tuple(BLOCKS)
+    records = [instance(), instance(Origin="QQQ", FlightDate="2025-11-27")]
+    pd.testing.assert_frame_equal(
+        build_features_from_validated(prepare_inference_features(records), all_blocks),
+        build_features(records, all_blocks),
+    )
+
+
+def test_validated_path_never_validates_again(monkeypatch):
+    frame = prepare_inference_features([instance()])
+    monkeypatch.setattr(
+        "data.features.prepare_inference_features",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("validou outra vez")),
+    )
+    build_features_from_validated(frame)
