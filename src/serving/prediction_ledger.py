@@ -24,25 +24,24 @@ class PredictionLedger:
         self.path = Path(path)
         self._lock = threading.Lock()
 
-    def _connect(self) -> sqlite3.Connection:
+        
+    def _connect(self) -> sqlite3.Connection: 
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=30)
         try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.execute("PRAGMA synchronous=NORMAL")
             connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS prediction_requests (
-                    request_id TEXT PRIMARY KEY,
-                    mode TEXT NOT NULL,
-                    instances_json TEXT NOT NULL,
-                    classifications_json TEXT NOT NULL,
-                    labels_json TEXT,
-                    outcomes_json TEXT,
-                    created_at TEXT NOT NULL,
-                    labels_received_at TEXT
-                )
-                """
+            """
+            CREATE TABLE IF NOT EXISTS prediction_requests (
+            request_id TEXT PRIMARY KEY,
+            mode TEXT NOT NULL,
+            instances_json TEXT NOT NULL,
+            classifications_json TEXT NOT NULL,
+            labels_json TEXT,
+            outcomes_json TEXT,
+            created_at TEXT NOT NULL,
+            labels_received_at TEXT
+            )
+            """
             )
             return connection
         except sqlite3.Error:
