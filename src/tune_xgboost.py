@@ -15,6 +15,7 @@ from sklearn.metrics import f1_score
 
 from train_lightgbm import experiment_name, fix_categories, load
 from train_xgboost import DEFAULT_EXPERIMENT, base_params, sample_weights
+from tune_lightgbm import STARTUP_TRIALS, add_stopping_arguments, run_study
 
 
 def search_space(trial: optuna.Trial) -> dict:
@@ -55,6 +56,7 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--val-sample", type=int, default=500_000, help="Validation rows per trial; 0 uses all.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
     parser.add_argument("--n-estimators", type=int, default=800, help="Upper bound on trees per trial.")
+    add_stopping_arguments(parser)
     args = parser.parse_args(argv)
 
     X_train, y_train = load("train", args.data_dir, args.sample)
@@ -82,7 +84,7 @@ def main(argv: list[str] | None = None) -> Path:
     study = optuna.create_study(
         study_name="xgboost-macro-f1",
         direction="maximize",
-        sampler=optuna.samplers.TPESampler(seed=42),
+        sampler=optuna.samplers.TPESampler(seed=42, n_startup_trials=STARTUP_TRIALS),
         pruner=optuna.pruners.MedianPruner(n_startup_trials=5, n_warmup_steps=50),
     )
 
@@ -92,22 +94,21 @@ def main(argv: list[str] | None = None) -> Path:
         mlflow.log_params({
             "trials": args.trials, "sample": args.sample, "val_sample": args.val_sample,
             "class_weight": args.class_weight, "sampler": "TPE(seed=42)", "pruner": "Median(5, 50)",
+            "patience": args.patience, "min_improvement": args.min_improvement,
         })
-        study.optimize(objective, n_trials=args.trials)
+        pruned = run_study(study, objective, args)
 
         best = study.best_params
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(best, indent=2))
 
-        pruned = sum(t.state == optuna.trial.TrialState.PRUNED for t in study.trials)
-        mlflow.log_metrics({"best_val_macro_f1": study.best_value, "pruned_trials": pruned})
         mlflow.log_artifact(str(args.output))
         trials_csv = args.output.with_name("trials.csv")
         study.trials_dataframe().to_csv(trials_csv, index=False)
         mlflow.log_artifact(str(trials_csv))
 
     print(f"\nBest validation macro-F1 {study.best_value:.4f} (trial {study.best_trial.number}, "
-          f"{study.best_trial.user_attrs['best_iteration']} trees); {pruned} of {args.trials} trials pruned")
+          f"{study.best_trial.user_attrs['best_iteration']} trees); {pruned} of {len(study.trials)} trials pruned")
     for key, value in best.items():
         print(f"  {key:<18}{value}")
     print(f"Parameters written to {args.output.resolve()}")

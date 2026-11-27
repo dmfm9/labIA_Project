@@ -11,6 +11,7 @@ import lightgbm as lgb
 import mlflow
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, cohen_kappa_score, confusion_matrix, f1_score, log_loss,
     precision_recall_fscore_support, roc_auc_score,
@@ -25,6 +26,8 @@ from data.schema import CLASS_NAMES, FEATURE_COLUMNS, TARGET_COLUMN
 CATEGORICAL = ["Reporting_Airline", "Origin", "Dest"]
 DEFAULT_EXPERIMENT = "flight-delay-lightgbm"
 CLASS_INDEX = {name: i for i, name in enumerate(CLASS_NAMES)}
+# Rows decoded and featurised at a time; feature validation needs about 0.8 GB per million rows.
+BATCH_ROWS = 250_000
 
 # Declared rather than inferred: all inputs are required, so integer times cannot be missing.
 SIGNATURE = ModelSignature(
@@ -55,12 +58,51 @@ class DelayModel(mlflow.pyfunc.PythonModel):
         return np.asarray(CLASS_NAMES)[self.predict_proba(model_input).argmax(axis=1)]
 
 
+def raw_batches(path: Path, columns: list[str], rows: np.ndarray | None = None):
+    """Stream record batches of a parquet file, optionally keeping only the given sorted row positions.
+
+    Only the requested columns are read and at most one batch is decoded at a time: reading the
+    whole file, provenance strings included, needs several GB for the training split.
+    """
+    offset = 0
+    for batch in pq.ParquetFile(path).iter_batches(batch_size=BATCH_ROWS, columns=columns):
+        start, offset = offset, offset + batch.num_rows
+        if rows is not None:
+            lo, hi = np.searchsorted(rows, [start, offset])
+            batch = batch.take(rows[lo:hi] - start)
+        if batch.num_rows:
+            yield batch.to_pandas()
+
+
 def load(split: str, data_dir: Path, sample: int | None = None) -> tuple[pd.DataFrame, pd.Series]:
-    frame = pd.read_parquet(data_dir / f"{split}.parquet")
+    """Features and labels for a split; `sample` draws the same rows, in the same order, as
+    DataFrame.sample(n=sample, random_state=42) on the whole file."""
+    path = data_dir / f"{split}.parquet"
+    rows = order = None
     if sample:
-        frame = frame.sample(n=min(sample, len(frame)), random_state=42)
-    X = build_features(frame.loc[:, list(FEATURE_COLUMNS)])
-    y = frame[TARGET_COLUMN].map(CLASS_INDEX)
+        total = pq.ParquetFile(path).metadata.num_rows
+        picked = np.random.RandomState(42).choice(total, size=min(sample, total), replace=False)
+        order = np.argsort(picked)
+        rows = picked[order]
+
+    parts, labels = [], []
+    for frame in raw_batches(path, [*FEATURE_COLUMNS, TARGET_COLUMN], rows):
+        labels.append(frame.pop(TARGET_COLUMN).map(CLASS_INDEX).to_numpy())
+        features = build_features(frame)
+        for col in CATEGORICAL:  # codes, not millions of Python strings
+            features[col] = features[col].astype("category")
+        parts.append(features)
+    for col in CATEGORICAL:  # one category set for all batches, so concat keeps the dtype and copies once
+        categories = sorted(set().union(*(part[col].cat.categories for part in parts)))
+        categories = pd.Index(categories, dtype=parts[0][col].cat.categories.dtype)
+        for part in parts:
+            part[col] = part[col].cat.set_categories(categories)
+    X = pd.concat(parts, ignore_index=True)
+    del parts
+    y = pd.Series(np.concatenate(labels), name=TARGET_COLUMN)
+    if order is not None:  # batches arrive in file order; restore the sampled order
+        restore = np.argsort(order)
+        X, y = X.take(restore).reset_index(drop=True), y.take(restore).reset_index(drop=True)
     return X, y
 
 
@@ -210,18 +252,23 @@ def log_data_manifest(data_dir: Path) -> None:
 def evaluate_raw_test(python_model: mlflow.pyfunc.PythonModel, data_dir: Path) -> dict:
     """Score raw test records through the saved wrapper, exactly as the API will.
 
-    The timing therefore includes building features from the raw records.
+    The timing therefore includes building features from the raw records. Records are scored a
+    batch at a time to bound memory; the prediction time is the sum over batches.
     """
-    test = pd.read_parquet(data_dir / "test.parquet")
-    return timed_evaluation(
-        test[TARGET_COLUMN].map(CLASS_INDEX), python_model.predict_proba, test.loc[:, list(FEATURE_COLUMNS)],
-    )
+    labels, probas, seconds = [], [], 0.0
+    for frame in raw_batches(data_dir / "test.parquet", [*FEATURE_COLUMNS, TARGET_COLUMN]):
+        labels.append(frame.pop(TARGET_COLUMN).map(CLASS_INDEX).to_numpy())
+        started = time.perf_counter()
+        probas.append(python_model.predict_proba(frame))
+        seconds += time.perf_counter() - started
+    proba = np.concatenate(probas)
+    return {**evaluate(pd.Series(np.concatenate(labels)), proba.argmax(axis=1), proba), "predict_seconds": seconds}
 
 
 def log_serving_model(python_model: mlflow.pyfunc.PythonModel, data_dir: Path) -> None:
     # Raw records as the API receives them; JSON integers arrive as int64.
-    example = pd.read_parquet(data_dir / "validation.parquet", columns=list(FEATURE_COLUMNS)).head(5)
-    example = example.astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
+    first = pq.ParquetFile(data_dir / "validation.parquet").iter_batches(batch_size=5, columns=list(FEATURE_COLUMNS))
+    example = next(first).to_pandas().astype({"CRSDepTime": "int64", "CRSArrTime": "int64"})
     mlflow.pyfunc.log_model(
         name="model",
         python_model=python_model,

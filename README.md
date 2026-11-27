@@ -142,6 +142,12 @@ The logged model is an MLflow pyfunc that takes raw records with canonical field
 
 Trials sample 500,000 training and 500,000 validation rows by default (`--sample`, `--val-sample`; `0` uses all) and stop at 800 trees (`--n-estimators`); the learning-rate floor and tree limit bound the duration of a single trial. The final training run keeps its own limit of 2,000 trees with early stopping. MLflow records a parent run `optuna-<n>-trials` with one nested run per trial, plus `best_params.json` and `trials.csv`, which are also written to `outputs/tuning/lightgbm/`.
 
+The study itself stops early once it stops finding better parameters: after the 10 random start-up trials, `--patience` (default `10`) consecutive trials that do not raise the best validation macro-F1 by more than `--min-improvement` (default `0.001`) end it; pruned trials count as not improving, and `--patience 0` always runs `--trials`. The parent run logs `trials_run`, `pruned_trials`, and the tag `stopped_early`. These options apply to all three tuners.
+
+### Memory
+
+Loading streams the parquet file in batches of 250,000 rows (`BATCH_ROWS` in `train_lightgbm.py`), reads only the model inputs and label, and keeps only the sampled rows of each batch, with categorical columns stored as category codes. The rows and their order equal `DataFrame.sample(n, random_state=42)` on the whole file. Test scoring goes through the saved model in the same batches. Measured on the prepared 2022–2023 data, peak memory of a default LightGBM tuning run is about 1.2 GB.
+
 ### XGBoost and random forest
 
 `src/train_xgboost.py` and `src/train_random_forest.py` take the same options as the LightGBM trainer and write the same report, MLflow metrics, and raw-input pyfunc model, so runs can be compared directly. Each run is tagged `model_type`; the default experiments are `flight-delay-xgboost` and `flight-delay-random-forest`, and `MLFLOW_EXPERIMENT_NAME` overrides both. In Docker, choose a trainer with `docker run --entrypoint python ... flight-train src/train_xgboost.py`.
@@ -162,7 +168,7 @@ Trials sample 500,000 training and 500,000 validation rows by default (`--sample
 | XGBoost | `max_depth` 4–12, `learning_rate` 0.05–0.3 (log), `min_child_weight` 1–100 (log), `colsample_bytree` and `subsample` 0.6–1.0, `reg_lambda` 0.001–10 (log) |
 | Random forest | `min_samples_leaf` 10–500 (log), `max_features` 0.2–0.8, `max_samples` 0.3–1.0, `criterion` gini or entropy |
 
-XGBoost trials use the same median pruner on validation log-loss as LightGBM. Random forest trials have no boosting rounds to report, so they always run to completion with 100 trees each (`--n-estimators`). Results go to `outputs/tuning/<model>/`.
+XGBoost trials use the same median pruner on validation log-loss as LightGBM. Random forest trials grow their 100 trees (`--n-estimators`) with warm starts, `--prune-step` (default `25`) trees at a time, and report validation macro-F1 after each step to a median pruner, which stops trials below the median of earlier trials at the same size. Warm starts draw the same tree seeds as a single fit, so a trial that is not pruned yields the same forest and score as before; scoring each step costs it about a quarter more time, while a trial pruned at 25 trees costs about 30% of a full one. `--prune-step 0` disables pruning. Results go to `outputs/tuning/<model>/`.
 
 ### Training in Docker
 

@@ -7,6 +7,7 @@ import mlflow
 import numpy as np
 import pandas as pd
 
+import train_lightgbm
 from conftest import synthetic_split
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS
 from train_lightgbm import evaluate, main
@@ -35,6 +36,7 @@ def test_evaluate_with_probabilities_adds_ranking_and_calibration_metrics():
 def test_one_command_trains_reports_and_saves_a_raw_input_model(processed_dir, tmp_path, monkeypatch):
     monkeypatch.setenv("MLFLOW_TRACKING_URI", (tmp_path / "mlruns").as_uri())
     monkeypatch.setenv("MLFLOW_EXPERIMENT_NAME", "test-training")
+    monkeypatch.setattr(train_lightgbm, "BATCH_ROWS", 64)  # loading and test scoring span several batches
 
     output_dir = main([
         "--data-dir", str(processed_dir), "--output-dir", str(tmp_path / "outputs"),
