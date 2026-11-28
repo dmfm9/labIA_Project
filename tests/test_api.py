@@ -1,6 +1,9 @@
 """HTTP contract tests for the prediction API."""
 
 import json
+import sqlite3
+from contextlib import closing
+from types import SimpleNamespace
 
 import pytest
 
@@ -217,6 +220,76 @@ def test_delayed_labels_are_joined_by_request_id_and_survive_restart(fake_model,
 
     assert retry.status_code == 200
     assert retry.get_json() == {"status": "received"}
+
+
+def test_prediction_ledger_captures_normalized_features_and_original_model(fake_model, tmp_path):
+    database = tmp_path / "prediction_ledger.sqlite3"
+    fake_model.metadata = SimpleNamespace(model_id="m-original")
+    client = create_app(model=fake_model, prediction_ledger_path=database).test_client()
+    payload = {
+        "request_id": "monitoring-round",
+        "mode": "live",
+        "instances": [{
+            "FL_DATE": "2027-01-15", "OP_UNIQUE_CARRIER": "AA", "ORIGIN": "JFK", "DEST": "LAX",
+            "CRS_DEP_TIME": "0900", "CRS_ARR_TIME": 1200, "CRS_ELAPSED_TIME": 360,
+            "DISTANCE": None, "ArrDelay": 90, "extra": "ignored",
+        }, flight(Origin="SFO")],
+    }
+    assert client.post("/classify", json=payload).status_code == 200
+
+    restarted = create_app(
+        model=fake_model, prediction_ledger_path=database, model_version="new-model",
+    ).test_client()
+    assert restarted.post("/classify", json=payload).status_code == 200
+
+    with closing(sqlite3.connect(database)) as connection:
+        rows = connection.execute(
+            "SELECT instances_json, classifications_json, monitoring_features_json, model_version "
+            "FROM prediction_requests"
+        ).fetchall()
+    assert len(rows) == 1
+    fingerprint, predictions, features, model_version = rows[0]
+    assert json.loads(fingerprint)["_prediction_ledger"]["count"] == 2
+    assert json.loads(predictions) == ["on_time", "severe_delay"]
+    assert json.loads(features) == [flight(Distance=None), flight(Origin="SFO")]
+    assert model_version == "m-original"
+
+
+@pytest.mark.parametrize("stored_instances", [
+    json.dumps([flight()]),
+    json.dumps({"_prediction_ledger": {"count": 1, "sha256": "placeholder"}}),
+])
+def test_existing_ledgers_migrate_and_preserve_delayed_labels(fake_model, tmp_path, stored_instances):
+    database = tmp_path / "prediction_ledger.sqlite3"
+    with closing(sqlite3.connect(database)) as connection, connection:
+        connection.execute("""
+            CREATE TABLE prediction_requests (
+                request_id TEXT PRIMARY KEY, mode TEXT NOT NULL, instances_json TEXT NOT NULL,
+                classifications_json TEXT NOT NULL, labels_json TEXT, outcomes_json TEXT,
+                created_at TEXT NOT NULL, labels_received_at TEXT
+            )
+        """)
+        connection.execute(
+            "INSERT INTO prediction_requests VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("legacy", "live", stored_instances, '["on_time"]', None, None,
+             "2026-11-28T12:00:00.000+00:00", None),
+        )
+    client = create_app(model=fake_model, prediction_ledger_path=database).test_client()
+    assert client.post("/labels", json={
+        "request_id": "legacy", "mode": "live", "labels": ["on_time"], "outcomes": [{}],
+    }).status_code == 200
+    assert client.post("/classify", json={
+        "request_id": "current", "mode": "live", "instances": [flight()],
+    }).status_code == 200
+
+    with closing(sqlite3.connect(database)) as connection:
+        legacy_labels, features, model_version = connection.execute(
+            "SELECT labels_json, monitoring_features_json, model_version "
+            "FROM prediction_requests WHERE request_id = 'legacy'"
+        ).fetchone()
+    assert json.loads(legacy_labels) == ["on_time"]
+    assert features is None
+    assert model_version is None
 
 
 def test_reused_request_id_accepts_retries_but_rejects_different_instances(

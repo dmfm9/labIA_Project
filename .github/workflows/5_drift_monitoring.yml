@@ -1,0 +1,144 @@
+name: 5 - Drift Monitoring
+
+on:
+  schedule:
+    - cron: "30 6 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Evaluation mode"
+        type: choice
+        options: [live, sandbox]
+        default: live
+      start:
+        description: "Inclusive start of the prediction window (ISO 8601)"
+        type: string
+      end:
+        description: "Exclusive end of the prediction window (ISO 8601)"
+        type: string
+      reference_start:
+        description: "Inclusive start of the earlier labeled reference window (ISO 8601)"
+        type: string
+      reference_end:
+        description: "Exclusive end of the earlier labeled reference window (ISO 8601)"
+        type: string
+
+permissions: {}
+
+jobs:
+  monitor-production:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, vm2-prod]
+    timeout-minutes: 30
+    concurrency:
+      group: mlops-pipeline
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      REPORT_DIR: /app/data/monitoring/${{ github.run_id }}-${{ github.run_attempt }}
+
+    steps:
+      - name: Run the drift monitor
+        id: monitor
+        env:
+          MONITORING_BASELINE: ${{ vars.MONITORING_BASELINE_PATH || '/app/data/monitoring-reference/train.parquet' }}
+          MODE: ${{ inputs.mode || 'live' }}
+          WINDOW_START: ${{ inputs.start }}
+          WINDOW_END: ${{ inputs.end }}
+          REFERENCE_START: ${{ inputs.reference_start }}
+          REFERENCE_END: ${{ inputs.reference_end }}
+        run: |
+          if [[ -z "$WINDOW_START$WINDOW_END$REFERENCE_START$REFERENCE_END" ]]; then
+            WINDOW_END=$(date -u +%F)
+            WINDOW_START=$(date -u -d "$WINDOW_END 7 days ago" +%F)
+            REFERENCE_END=$WINDOW_START
+            REFERENCE_START=$(date -u -d "$WINDOW_END 14 days ago" +%F)
+          elif [[ -z "$WINDOW_START" || -z "$WINDOW_END" ]]; then
+            echo '::error::Supply both start and end for a custom prediction window.'
+            exit 2
+          fi
+
+          args=(
+            --ledger /app/data/prediction_ledger.sqlite3
+            --baseline "$MONITORING_BASELINE"
+            --mode "$MODE"
+            --start "$WINDOW_START"
+            --end "$WINDOW_END"
+            --output-dir "$REPORT_DIR"
+            --allow-missing-ledger
+            --fail-on-alert
+          )
+          [[ -z "$REFERENCE_START" ]] || args+=(--reference-start "$REFERENCE_START")
+          [[ -z "$REFERENCE_END" ]] || args+=(--reference-end "$REFERENCE_END")
+
+          exit_code=0
+          docker exec serving-prod python /app/src/monitor_ledger.py "${args[@]}" || exit_code=$?
+          printf 'exit_code=%s\n' "$exit_code" >> "$GITHUB_OUTPUT"
+
+      - name: Collect monitoring reports
+        if: always() && steps.monitor.outputs.exit_code != ''
+        env:
+          ARTIFACT_DIR: ${{ runner.temp }}/drift-monitoring-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          if docker exec serving-prod test -d "$REPORT_DIR"; then
+            mkdir -p "$ARTIFACT_DIR"
+            docker cp "serving-prod:$REPORT_DIR/." "$ARTIFACT_DIR"
+          fi
+
+      - name: Upload monitoring reports
+        if: always() && steps.monitor.outputs.exit_code != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: drift-monitoring-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/drift-monitoring-${{ github.run_id }}-${{ github.run_attempt }}/summary.json
+            ${{ runner.temp }}/drift-monitoring-${{ github.run_id }}-${{ github.run_attempt }}/model-*/report.json
+            ${{ runner.temp }}/drift-monitoring-${{ github.run_id }}-${{ github.run_attempt }}/model-*/report.md
+          if-no-files-found: ignore
+
+      - name: Publish monitoring outcome
+        if: always() && steps.monitor.outputs.exit_code != ''
+        env:
+          MONITOR_EXIT: ${{ steps.monitor.outputs.exit_code }}
+          ARTIFACT_DIR: ${{ runner.temp }}/drift-monitoring-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          if [[ ! -f "$ARTIFACT_DIR/summary.json" ]]; then
+            echo "::error::The drift monitor produced no summary (exit $MONITOR_EXIT). See the monitor logs."
+            exit 1
+          fi
+
+          report_exit=0
+          docker exec -i serving-prod python - "$REPORT_DIR/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY' || report_exit=$?
+          import json
+          import sys
+          from html import escape
+          from pathlib import Path
+
+          summary = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+          window = summary["window"]
+          labeled_rows = sum(model["labeled_rows"] for model in summary["models"])
+          alerts = summary["alerts"]
+          print(f"## Drift monitoring ({summary['status']})")
+          print()
+          print(f"- {summary['mode']} from {window['start']} to {window['end']} (end exclusive)")
+          print(f"- {window['captured_rows']:,} captured flights, {labeled_rows:,} with labels")
+          print(f"- {window['legacy_rows']:,} flights from older entries without monitoring features")
+          print(f"- {len(alerts):,} alerts")
+          for alert in alerts[:20]:
+              print(f"  - {escape(alert)}")
+          if len(alerts) > 20:
+              print("  - See the report artifact for all alerts.")
+          if summary["status"] == "alert":
+              raise SystemExit(10)
+          PY
+
+          if [[ "$MONITOR_EXIT" == 1 && "$report_exit" == 10 ]]; then
+            echo '::warning::Drift alerts triggered. See the monitoring summary and report artifact.'
+            exit 1
+          fi
+          if [[ "$MONITOR_EXIT" != 0 || "$report_exit" != 0 ]]; then
+            echo "::error::Drift monitoring failed (monitor exit $MONITOR_EXIT, summary exit $report_exit)."
+            exit 1
+          fi
