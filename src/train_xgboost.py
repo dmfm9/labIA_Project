@@ -13,10 +13,12 @@ import xgboost as xgb
 from sklearn.utils.class_weight import compute_sample_weight
 
 from data.models import XGBDelayModel
-from utils import (
-    DEFAULT_EXPERIMENT, DEFAULT_FEATURE_SET, evaluate_raw_test, experiment_name, flat_metrics, log_and_register,
-    log_data_manifest, log_feature_set, prepare_training_data, print_summary, timed_evaluation, write_report,
+from evaluation import evaluate_raw_test, flat_metrics, print_summary, timed_evaluation, write_report
+from registry import (
+    DEFAULT_EXPERIMENT, experiment_name, log_and_register, log_data_manifest, log_feature_set,
+    resolve_registry_env,
 )
+from utils import DEFAULT_FEATURE_SET, prepare_training_data
 
 
 def base_params(n_estimators: int = 2000) -> dict:
@@ -51,7 +53,8 @@ def main(argv: list[str] | None = None) -> Path:
     parser.add_argument("--params-file", type=Path,
                         help="JSON of XGBoost parameters, e.g. best_params.json from tune_xgboost.py.")
     args = parser.parse_args(argv)
-
+    model_name, commit_sha = resolve_registry_env()
+    
     prepared = prepare_training_data(args.data_dir, args.sample, args.val_sample, args.feature_set)
     X_train, y_train, X_val, y_val = prepared.X_train, prepared.y_train, prepared.X_val, prepared.y_val
 
@@ -59,7 +62,7 @@ def main(argv: list[str] | None = None) -> Path:
     if args.params_file:
         params.update(json.loads(args.params_file.read_text()))
 
-    commit = os.environ.get("COMMIT_SHA", "local")
+    commit = commit_sha or "local"
     mlflow.set_experiment(experiment_name(DEFAULT_EXPERIMENT))
     with mlflow.start_run(run_name=f"xgboost-{commit[:7]}") as run:
         mlflow.set_tags({

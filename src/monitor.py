@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS, NUMERIC_FEATURES, TARGET_COLUMN
-from utils import CLASS_INDEX, evaluate
+from evaluation import CLASS_INDEX, evaluate
 
 CATEGORICAL_FEATURES = ("Reporting_Airline", "Origin", "Dest")
 SUBGROUPS = ("Reporting_Airline", "Origin")

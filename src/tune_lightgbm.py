@@ -13,7 +13,7 @@ import optuna
 
 from cv import CV_EXPERIMENT, cross_validate, load_frame
 from train_lightgbm import base_params
-from utils import experiment_name
+from registry import experiment_name
 
 
 def search_space(trial: optuna.Trial) -> dict:

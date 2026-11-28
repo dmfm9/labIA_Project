@@ -94,4 +94,4 @@ def test_prepared_entry_point_matches_public_predict(build, prepared, processed_
     np.testing.assert_array_equal(
         served.predict_prepared(prepare_inference_features(raw, lenient=True)),
         served.predict(None, raw),
-    )    
+    ) 

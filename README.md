@@ -8,6 +8,9 @@ This project prepares the 2022 and 2023 BTS flight records for arrival-delay cla
 | --- | --- |
 | `src/prepare_data.py`, `src/data/` | Clean, validate, and prepare model features |
 | `src/train*.py`, `src/tune*.py` | Train and tune models |
+| `src/utils.py` | Load raw splits and build training matrices (no MLflow) |
+| `src/evaluation.py` | Metrics, test-set scoring and training reports (no MLflow) |
+| `src/registry.py` | MLflow tracking helpers and Model Registry registration |
 | `src/serving/` | Batch inference API |
 | `src/monitor.py`, `src/monitor_ledger.py` | Monitor evaluation rounds from files or the API ledger |
 | `src/score_endpoint.py`, `src/replay_monitoring.py` | Capture predictions and replay delayed outcomes |
@@ -207,12 +210,24 @@ python src\train_lightgbm.py --class-weight balanced
 For the final model use `--sample 0` and the tuned `--params-file`; the
 LightGBM default of one million rows is meant for quick experiments.
 
+`--evaluate-test` scores the raw test records through the saved model in
+batches of 250,000 rows. Its `test_predict_seconds` includes input validation
+and feature engineering, so it is not comparable with the validation value
+(which the promotion gate uses).
+
 Each run saves reports and confusion matrices and logs metrics and model
 artifacts to MLflow. The registered model accepts raw canonical fields and
 returns the three delay classes.
 `MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`);
 `MLFLOW_EXPERIMENT_NAME` overrides the experiment. CI also tags runs with the
 model type and commit.
+
+If `COMMIT_SHA` is set, `MLFLOW_MODEL_NAME` must be set too; the trainers
+check this at startup and exit before training, instead of failing at the
+registration step.
+
+Registered model versions always carry the tags `validation_macro_f1` and
+`validation_recall_severe_delay`, which the promotion gate requires.
 
 ### Feature analysis, cross-validation, and ablation
 
@@ -407,7 +422,7 @@ docker run --rm -p 5000:8080 `
 
 Set the MLflow authentication variables as needed by the tracking server. Use
 the same `/health` and `/classify` requests above to test the container. The
-container runs gunicorn with one worker and four threads, and a health check
+container runs gunicorn with one worker and two threads, and a health check
 that allows 120 seconds for the model to load.
 
 ### API request limits, metrics, and prediction logs

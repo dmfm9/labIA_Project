@@ -26,7 +26,7 @@ import mlflow
 import pandas as pd
 
 from cv import CV_EXPERIMENT, FEATURE_SETS, FOLDS, cross_validate, cv_params, load_frame
-from utils import experiment_name
+from registry import experiment_name
 
 DEFAULT_SETS = ("calendar", "calendar_route")
 NOISE_FLOOR = 0.002  # Macro-F1 differences below this threshold are treated as noise until confirmed with another seed

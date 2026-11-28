@@ -5,11 +5,12 @@ import json
 import mlflow
 import numpy as np
 import pandas as pd
+import pytest
 
 from conftest import synthetic_split
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS
 from train_lightgbm import main
-from utils import evaluate
+from evaluation import evaluate
 from tune_lightgbm import main as tune_main
 
 
@@ -88,3 +89,10 @@ def test_tuned_parameters_feed_the_training_command(cv_dir, tmp_path, monkeypatc
     ])
     run = mlflow.get_run(json.loads((output_dir / "report.json").read_text())["run_id"])
     assert run.data.params["num_leaves"] == str(best["num_leaves"])
+    
+def test_commit_sha_without_model_name_fails_before_training(processed_dir, tmp_path, monkeypatch):
+    monkeypatch.setenv("COMMIT_SHA", "abc123")
+    monkeypatch.delenv("MLFLOW_MODEL_NAME", raising=False)
+
+    with pytest.raises(SystemExit):
+        main(["--data-dir", str(processed_dir), "--output-dir", str(tmp_path / "out")]) 

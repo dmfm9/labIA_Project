@@ -34,9 +34,11 @@ import pyarrow.parquet as pq
 from data.feature_engineer import FeatureEngineer
 from data.schema import DEFAULT_TEST_START, FEATURE_COLUMNS, TARGET_COLUMN
 from train_lightgbm import base_params
-from utils import CLASS_INDEX, evaluate, experiment_name, fix_categories
 import xgboost as xgb
 from train_xgboost import base_params as xgb_base_params, sample_weights
+from evaluation import CLASS_INDEX, evaluate
+from registry import experiment_name
+from utils import fix_categories
 
 CV_EXPERIMENT = "flight-delay-cv"
 TRAIN_START = pd.Timestamp("2022-01-01")
