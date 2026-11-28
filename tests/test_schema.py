@@ -155,3 +155,15 @@ def test_validated_path_never_validates_again(monkeypatch):
         lambda *a, **k: (_ for _ in ()).throw(AssertionError("validou outra vez")),
     )
     build_features_from_validated(frame)
+    
+def test_lenient_accepts_null_elapsed_and_distance_but_strict_does_not():
+    record = instance(CRSElapsedTime=None, Distance=None)
+    features = prepare_inference_features([record], lenient=True)
+    assert features[["CRSElapsedTime", "Distance"]].isna().all().all()
+    with pytest.raises(InvalidInstances):
+        prepare_inference_features([record])
+
+@pytest.mark.parametrize("bad", ["abc", 0, -5])
+def test_lenient_still_rejects_garbage_and_non_positive(bad):
+    with pytest.raises(InvalidInstances):
+        prepare_inference_features([instance(Distance=bad)], lenient=True)

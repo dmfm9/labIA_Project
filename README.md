@@ -233,6 +233,7 @@ python feature_analysis/baseline_logistic.py
 python feature_analysis/feature_ablation.py
 python feature_analysis/evaluate_candidates.py
 python feature_analysis/cv.py --feature-set final --params-file config\lightgbm_best_params.json
+python feature_analysis/cv.py --model xgboost --feature-set final --params-file config\xgboost_best_params.json --output-dir docs\feature_analysis\cv_xgboost_tuned
 python feature_analysis/ablation.py --reference baseline --sets calendar calendar_route
 ```
 
