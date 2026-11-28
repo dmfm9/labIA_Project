@@ -54,6 +54,16 @@ def load_model(model_uri: str | None = None) -> Any:
     import mlflow
     return mlflow.pyfunc.load_model(uri)
 
+
+def _model_identifier(model: Any, uri: str | None = None) -> str:
+    metadata = getattr(model, "metadata", None)
+    model_id = getattr(metadata, "model_id", None) or getattr(metadata, "model_uuid", None)
+    if isinstance(model_id, str) and model_id:
+        return model_id
+    model_type = type(model)
+    return uri or f"injected:{model_type.__module__}.{model_type.__qualname__}"
+
+
 def make_predictor(model: Any) -> Callable[[Any], Any]:
     """ Usa predict_prepared se o modelo o tiver; senão o predict normal """
     try:
@@ -76,6 +86,7 @@ def create_app(
     max_batch_size: int | None = None,
     prediction_log_path: str | Path | None = None,
     prediction_ledger_path: str | Path | None = None,
+    model_version: str | None = None,
 ) -> Flask:
     app = Flask(__name__)
     max_content_length = _positive_int_setting(
@@ -95,9 +106,11 @@ def create_app(
     prediction_ledger = PredictionLedger(ledger_path)
     metrics = ApiMetrics()
     prediction_log_lock = threading.Lock()
+    model_uri = model_uri_from_env() if model_loader is load_model else None
     state: dict[str, Any] = {
         "model": model,
         "predict": make_predictor(model) if model is not None else None,
+        "model_version": model_version or (_model_identifier(model) if model is not None else None),
         "last_attempt": float("-inf"),
     }
     lock = threading.Lock()
@@ -123,8 +136,9 @@ def create_app(
             if state["model"] is None and time.monotonic() - state["last_attempt"] >= RETRY_SECONDS:
                 state["last_attempt"] = time.monotonic()
                 try:
-                    loaded = model_loader()
+                    loaded = load_model(model_uri) if model_loader is load_model else model_loader()
                     state["predict"] = make_predictor(loaded)
+                    state["model_version"] = model_version or _model_identifier(loaded, model_uri)
                     state["model"] = loaded
                     app.logger.info("Model loaded.")
                 except Exception:
@@ -253,8 +267,11 @@ def create_app(
 
         if request_id is not None:
             try:
+                monitoring_features = instances.astype(object).where(instances.notna(), None)
                 prediction_ledger.record_predictions(
                     request_id.strip(), mode, raw_instances, predictions,
+                    monitoring_features=monitoring_features.to_dict(orient="records"),
+                    model_version=state["model_version"],
                 )
             except LedgerConflict as error:
                 return _error(409, "request_id_conflict", str(error))
