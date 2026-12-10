@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from feature_analysis.correlation_matrix import calculate_correlation_matrix, main
+from correlation_matrix import calculate_correlation_matrix, main
 
 
 def test_calculate_correlation_matrix_uses_numeric_features_only():
