@@ -25,6 +25,7 @@ Legitimate differences (documented, not configuration misalignments):
 
 | Folder | Contents | Source |
 | --- | --- | --- |
+| `correlation/` | Pearson correlation matrix for numeric engineered features | `feature_analysis/correlation_matrix.py` |
 | `step_a/` | Rates by feature range, association ranking, drift | `feature_analysis/feature_rate.py` |
 | `step_b/` | Logistic baseline (`metrics.json`, `meta.json`) | `feature_analysis/baseline_logistic.py` |
 | `step_c/` | Group-based ablation, single split | `feature_analysis/feature_ablation.py` |
@@ -35,6 +36,7 @@ Legitimate differences (documented, not configuration misalignments):
 ## Reproducing the analysis
 
 ```bash
+python feature_analysis/correlation_matrix.py  # Pearson correlation matrix
 python feature_analysis/feature_rate.py            # A
 python feature_analysis/baseline_logistic.py       # B
 python feature_analysis/feature_ablation.py        # C
