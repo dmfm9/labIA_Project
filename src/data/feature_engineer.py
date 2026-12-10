@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 
-from data.features import build_features, BLOCKS
+from data.features import build_features, BLOCKS, build_features_from_validated
 import numpy as np
 from data.schema import prepare_inference_features
 
@@ -100,14 +100,19 @@ class FeatureEngineer:
         return result
 
     def features(self, raw: pd.DataFrame | list[dict]) -> pd.DataFrame:
-        """Raw flight records in, model features out (the serving path)."""
-        imputer = getattr(self, "imputer_", None)      
-        if imputer is None:                            
+        """Validates input data and delegates feature computation."""
+        if getattr(self, "imputer_", None) is None:                 
             return self.transform(build_features(raw, self.blocks))
-        frame = prepare_inference_features(raw, lenient=True)
-        frame, missing = imputer.transform(frame)
-        X = self.transform(build_features(frame, self.blocks))
-        if missing["CRSElapsedTime"].any() and "route_elapsed_diff" in X:
+        return self.features_from_validated(prepare_inference_features(raw, lenient=True))
+    
+    def features_from_validated(self, frame):
+        """Builds features from an already validated DataFrame."""
+        imputer = getattr(self, "imputer_", None)
+        missing = None
+        if imputer is not None:
+            frame, missing = imputer.transform(frame)
+        X = self.transform(build_features_from_validated(frame, self.blocks))
+        if missing is not None and missing["CRSElapsedTime"].any() and "route_elapsed_diff" in X:
             X.loc[missing["CRSElapsedTime"], "route_elapsed_diff"] = np.nan
         return X
     

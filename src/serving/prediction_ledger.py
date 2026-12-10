@@ -23,25 +23,40 @@ class PredictionLedger:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self._lock = threading.Lock()
+        self._schema_ready = False
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=30)
         try:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS prediction_requests (
-                    request_id TEXT PRIMARY KEY,
-                    mode TEXT NOT NULL,
-                    instances_json TEXT NOT NULL,
-                    classifications_json TEXT NOT NULL,
-                    labels_json TEXT,
-                    outcomes_json TEXT,
-                    created_at TEXT NOT NULL,
-                    labels_received_at TEXT
-                )
-                """
-            )
+            if not self._schema_ready:
+                with connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    connection.execute(
+                        """
+                        CREATE TABLE IF NOT EXISTS prediction_requests (
+                            request_id TEXT PRIMARY KEY,
+                            mode TEXT NOT NULL,
+                            instances_json TEXT NOT NULL,
+                            classifications_json TEXT NOT NULL,
+                            labels_json TEXT,
+                            outcomes_json TEXT,
+                            created_at TEXT NOT NULL,
+                            labels_received_at TEXT,
+                            monitoring_features_json TEXT,
+                            model_version TEXT
+                        )
+                        """
+                    )
+                    columns = {row[1] for row in connection.execute("PRAGMA table_info(prediction_requests)")}
+                    for name in ("monitoring_features_json", "model_version"):
+                        if name not in columns:
+                            connection.execute(f"ALTER TABLE prediction_requests ADD COLUMN {name} TEXT")
+                    connection.execute(
+                        "CREATE INDEX IF NOT EXISTS prediction_requests_mode_created_at "
+                        "ON prediction_requests(mode, created_at)"
+                    )
+                self._schema_ready = True
             return connection
         except sqlite3.Error:
             connection.close()
@@ -57,6 +72,9 @@ class PredictionLedger:
         mode: str,
         instances: list[dict[str, Any]],
         classifications: list[str],
+        *,
+        monitoring_features: list[dict[str, Any]] | None = None,
+        model_version: str | None = None,
     ) -> None:
         serialized_instances = self._serialize(instances)
         instance_fingerprint = self._serialize({
@@ -68,10 +86,16 @@ class PredictionLedger:
             },
         })
         serialized_classifications = self._serialize(classifications)
+        serialized_features = None
+        if monitoring_features is not None:
+            if len(monitoring_features) != len(classifications):
+                raise ValueError("Monitoring features must match the number of classifications.")
+            serialized_features = self._serialize(monitoring_features)
         with self._lock:
             connection = self._connect()
             try:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
                     existing = connection.execute(
                         """
                         SELECT mode, instances_json, classifications_json
@@ -96,8 +120,9 @@ class PredictionLedger:
                     connection.execute(
                         """
                         INSERT INTO prediction_requests (
-                            request_id, mode, instances_json, classifications_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?)
+                            request_id, mode, instances_json, classifications_json, created_at,
+                            monitoring_features_json, model_version
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
                         """,
                         (
                             request_id,
@@ -105,6 +130,8 @@ class PredictionLedger:
                             instance_fingerprint,
                             serialized_classifications,
                             datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                            serialized_features,
+                            model_version,
                         ),
                     )
             finally:
@@ -123,6 +150,7 @@ class PredictionLedger:
             connection = self._connect()
             try:
                 with connection:
+                    connection.execute("BEGIN IMMEDIATE")
                     row = connection.execute(
                         """
                         SELECT mode, instances_json, classifications_json,

@@ -34,12 +34,28 @@ import pyarrow.parquet as pq
 from data.feature_engineer import FeatureEngineer
 from data.schema import DEFAULT_TEST_START, FEATURE_COLUMNS, TARGET_COLUMN
 from train_lightgbm import base_params
-from utils import CLASS_INDEX, evaluate, experiment_name, fix_categories
+import xgboost as xgb
+from train_xgboost import base_params as xgb_base_params, sample_weights
+from evaluation import CLASS_INDEX, evaluate
+from registry import experiment_name
+from utils import fix_categories
 
 CV_EXPERIMENT = "flight-delay-cv"
 TRAIN_START = pd.Timestamp("2022-01-01")
 TEST_START = pd.Timestamp(DEFAULT_TEST_START)  # Cross-validation must never reach this date
+MODELS = ("lightgbm", "xgboost")
 
+def fit_fold_model(model_type, params, class_weight, X_train, y_train, X_val, y_val):
+    """Treina um fold. Devolve (modelo, nº de árvores mantidas)."""
+    if model_type == "lightgbm":
+        model = lgb.LGBMClassifier(**params)  # class_weight já vem em params
+        model.fit(X_train, y_train, eval_set=[(X_val, y_val)],
+                  callbacks=[lgb.early_stopping(30, verbose=False)])
+        return model, int(model.best_iteration_)
+    model = xgb.XGBClassifier(**params)  
+    model.fit(X_train, y_train, sample_weight=sample_weights(y_train, class_weight),
+              eval_set=[(X_val, y_val)], verbose=False)
+    return model, int(model.best_iteration) + 1  
 
 @dataclass(frozen=True)
 class Fold:
@@ -142,7 +158,8 @@ def subsample(frame: pd.DataFrame, n: int, seed: int) -> pd.DataFrame:
 # One fold
 
 def run_fold(frame, dates, fold: Fold, params: dict, make_features: FeatureFn,
-             sample: int, val_sample: int, seed: int = 42) -> dict:
+             sample: int, val_sample: int, seed: int = 42,
+             model_type: str = "lightgbm", class_weight: str = "balanced") -> dict:
     train = frame[(dates >= TRAIN_START) & (dates < fold.val_start)]
     val = frame[(dates >= fold.val_start) & (dates < fold.val_end)]
     if train.empty or val.empty:
@@ -153,11 +170,10 @@ def run_fold(frame, dates, fold: Fold, params: dict, make_features: FeatureFn,
     y_train = train[TARGET_COLUMN].map(CLASS_INDEX)
     y_val = val[TARGET_COLUMN].map(CLASS_INDEX)
 
-    model = lgb.LGBMClassifier(**params)
     started = time.perf_counter()
     # Early stopping on the fold's own validation set is slightly optimistic, but applied equally to every candidate.
-    model.fit(X_train, y_train, eval_set=[(X_val, y_val)],
-              callbacks=[lgb.early_stopping(30, verbose=False)])
+    model, best_iteration = fit_fold_model(model_type, params, class_weight,
+                                           X_train, y_train, X_val, y_val)
     seconds = time.perf_counter() - started
 
     proba = model.predict_proba(X_val)
@@ -165,7 +181,7 @@ def run_fold(frame, dates, fold: Fold, params: dict, make_features: FeatureFn,
         "fold": fold.name,
         "train_rows": len(train), "val_rows": len(val),
         "train_max_date": str(train["FlightDate"].max()), "val_min_date": str(val["FlightDate"].min()),
-        "best_iteration": int(model.best_iteration_), "training_seconds": seconds,
+        "best_iteration": best_iteration, "training_seconds": seconds,
         "evaluation": evaluate(y_val, proba.argmax(axis=1), proba),
     }
 
@@ -227,22 +243,27 @@ def cross_validate(
     seed: int = 42,
     params_file: Path | None = None,
     make_features: FeatureFn | None = None,
-    run_name: str | None = None
+    run_name: str | None = None,
+    model_type: str = "lightgbm",
+    class_weight: str = "balanced",
 ) -> dict:
     """Runs every fold for one feature set and logs the results to MLflow."""
 
     if make_features is None:
         make_features = FEATURE_SETS[feature_set]
 
-    with mlflow.start_run(run_name=run_name or f"cv-{feature_set}", nested=True) as parent:
+    default_run_name = f"cv-{model_type}-{feature_set}"
+    with mlflow.start_run(run_name=run_name or default_run_name, nested=True) as parent:
         mlflow.set_tags({
-            "model_type": "lightgbm",
+            "model_type": model_type,
             "cv": "expanding_window",
             "feature_set": feature_set,
         })
 
+        extra_params = {"class_weight": class_weight} if model_type == "xgboost" else {}
         mlflow.log_params({
             **params,
+            **extra_params,
             "sample": sample,
             "val_sample": val_sample,
             "seed": seed,
@@ -260,7 +281,8 @@ def cross_validate(
         for fold in FOLDS:
             result = run_fold(
                 frame, dates, fold, params,
-                make_features, sample, val_sample, seed
+                make_features, sample, val_sample, seed,
+                model_type=model_type, class_weight=class_weight,
             )
             results.append(result)
 
@@ -293,6 +315,7 @@ def cross_validate(
 
         report = {
             "run_id": parent.info.run_id,
+            "model": model_type,
             "feature_set": feature_set,
             "summary": summary,
             "folds": results,
@@ -306,8 +329,10 @@ def cross_validate(
     return report
 
 
-def cv_params(class_weight: str, n_estimators: int, params_file: Path | None) -> dict:
-    params = base_params(class_weight, n_estimators)
+def cv_params(class_weight: str, n_estimators: int, params_file: Path | None,
+              model_type: str = "lightgbm") -> dict:
+    params = (base_params(class_weight, n_estimators) if model_type == "lightgbm"
+              else xgb_base_params(n_estimators))
     if params_file:
         params.update(json.loads(params_file.read_text()))
     return params
@@ -318,22 +343,24 @@ def cv_params(class_weight: str, n_estimators: int, params_file: Path | None) ->
 def main(argv: list[str] | None = None) -> dict:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", type=Path, default=Path("data/processed_v2"))
+    parser.add_argument("--model", choices=MODELS, default="lightgbm")
     parser.add_argument("--feature-set", choices=sorted(FEATURE_SETS), default="baseline")
     parser.add_argument("--sample", type=int, default=1_000_000, help="Training rows per fold; 0 uses all rows.")
     parser.add_argument("--val-sample", type=int, default=500_000, help="Validation rows per fold; 0 uses all rows.")
     parser.add_argument("--class-weight", choices=["none", "balanced"], default="balanced")
     parser.add_argument("--n-estimators", type=int, default=800)
-    parser.add_argument("--params-file", type=Path, help="JSON file containing LightGBM parameters.")
+    parser.add_argument("--params-file", type=Path, help="JSON file containing model parameters.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output-dir", type=Path, default=Path("docs/feature_analysis/cv"),
                         help="Local directory for cv_report.json and summary.md (in addition to MLflow).")
     args = parser.parse_args(argv)
 
-    params = cv_params(args.class_weight, args.n_estimators, args.params_file)
+    params = cv_params(args.class_weight, args.n_estimators, args.params_file, model_type=args.model)
     frame, dates = load_frame(args.data_dir)
     mlflow.set_experiment(experiment_name(CV_EXPERIMENT))
     report = cross_validate(frame, dates, args.feature_set, params, args.sample, args.val_sample,
-                            args.seed, args.params_file)
+                            args.seed, args.params_file,
+                            model_type=args.model, class_weight=args.class_weight)
     print_summary(args.feature_set, report["folds"], report["summary"])
     run_dir = save_report(report, args.output_dir)
     print(f"\nLocal report saved to {run_dir.resolve()}")

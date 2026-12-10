@@ -55,6 +55,22 @@ def load_model(model_uri: str | None = None) -> Any:
     return mlflow.pyfunc.load_model(uri)
 
 
+def _model_identifier(model: Any, uri: str | None = None) -> str:
+    metadata = getattr(model, "metadata", None)
+    model_id = getattr(metadata, "model_id", None) or getattr(metadata, "model_uuid", None)
+    if isinstance(model_id, str) and model_id:
+        return model_id
+    model_type = type(model)
+    return uri or f"injected:{model_type.__module__}.{model_type.__qualname__}"
+
+
+def make_predictor(model: Any) -> Callable[[Any], Any]:
+    """ Usa predict_prepared se o modelo o tiver; senão o predict normal """
+    try:
+        return model.unwrap_python_model().predict_prepared
+    except Exception:
+        return lambda frame: model.predict(frame.astype({c: object for c in STRING_COLUMNS}))
+
 def _error(status: int, error: str, message: str, details: list[dict[str, Any]] | None = None):
     body: dict[str, Any] = {"error": error, "message": message}
     if details is not None:
@@ -70,6 +86,7 @@ def create_app(
     max_batch_size: int | None = None,
     prediction_log_path: str | Path | None = None,
     prediction_ledger_path: str | Path | None = None,
+    model_version: str | None = None,
 ) -> Flask:
     app = Flask(__name__)
     max_content_length = _positive_int_setting(
@@ -89,7 +106,13 @@ def create_app(
     prediction_ledger = PredictionLedger(ledger_path)
     metrics = ApiMetrics()
     prediction_log_lock = threading.Lock()
-    state: dict[str, Any] = {"model": model, "last_attempt": float("-inf")}
+    model_uri = model_uri_from_env() if model_loader is load_model else None
+    state: dict[str, Any] = {
+        "model": model,
+        "predict": make_predictor(model) if model is not None else None,
+        "model_version": model_version or (_model_identifier(model) if model is not None else None),
+        "last_attempt": float("-inf"),
+    }
     lock = threading.Lock()
 
     @app.before_request
@@ -113,7 +136,10 @@ def create_app(
             if state["model"] is None and time.monotonic() - state["last_attempt"] >= RETRY_SECONDS:
                 state["last_attempt"] = time.monotonic()
                 try:
-                    state["model"] = model_loader()
+                    loaded = load_model(model_uri) if model_loader is load_model else model_loader()
+                    state["predict"] = make_predictor(loaded)
+                    state["model_version"] = model_version or _model_identifier(loaded, model_uri)
+                    state["model"] = loaded
                     app.logger.info("Model loaded.")
                 except Exception:
                     metrics.observe_model_load_failure()
@@ -229,11 +255,11 @@ def create_app(
             return _error(503, "model_unavailable", "Prediction model is unavailable.")
 
         try:
-            predictions = current.predict(instances.astype({c: object for c in STRING_COLUMNS}))
+            predictions = state["predict"](instances)
         except Exception:
             app.logger.exception("Prediction failed.")
             return _error(500, "prediction_failed", "The model could not classify the flights.")
-
+        
         predictions = [str(p) for p in predictions]
         if len(predictions) != len(instances) or any(p not in CLASS_NAMES for p in predictions):
             app.logger.error("Model returned an invalid prediction response.")
@@ -241,8 +267,11 @@ def create_app(
 
         if request_id is not None:
             try:
+                monitoring_features = instances.astype(object).where(instances.notna(), None)
                 prediction_ledger.record_predictions(
                     request_id.strip(), mode, raw_instances, predictions,
+                    monitoring_features=monitoring_features.to_dict(orient="records"),
+                    model_version=state["model_version"],
                 )
             except LedgerConflict as error:
                 return _error(409, "request_id_conflict", str(error))

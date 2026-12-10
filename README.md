@@ -8,13 +8,17 @@ This project prepares the 2022 and 2023 BTS flight records for arrival-delay cla
 | --- | --- |
 | `src/prepare_data.py`, `src/data/` | Clean, validate, and prepare model features |
 | `src/train*.py`, `src/tune*.py` | Train and tune models |
+| `src/utils.py` | Load raw splits and build training matrices (no MLflow) |
+| `src/evaluation.py` | Metrics, test-set scoring and training reports (no MLflow) |
+| `src/registry.py` | MLflow tracking helpers and Model Registry registration |
 | `src/serving/` | Batch inference API |
-| `src/monitor.py`, `src/score_endpoint.py` | Capture predictions and monitor evaluation rounds |
+| `src/monitor.py`, `src/monitor_ledger.py` | Monitor evaluation rounds from files or the API ledger |
+| `src/score_endpoint.py`, `src/replay_monitoring.py` | Capture predictions and replay delayed outcomes |
 | `feature_analysis/` | Feature studies, cross-validation, and ablation |
 | `model-promotion/` | MLflow model promotion and quality gates |
 | `dvc.yaml`, `params.yaml`, `dvc.lock` | Data pipeline, parameters, and pinned data version |
 | `config/` | Model parameters and production feature set |
-| `.github/workflows/` | CI, training, staging, and deployment |
+| `.github/workflows/` | CI, training, staging, deployment, and drift monitoring |
 | `tests/` | Automated tests |
 | `dataset/`, `data/` | Raw and prepared datasets, tracked by DVC |
 | `docs/feature_analysis/` | Feature-analysis reports |
@@ -206,12 +210,24 @@ python src\train_lightgbm.py --class-weight balanced
 For the final model use `--sample 0` and the tuned `--params-file`; the
 LightGBM default of one million rows is meant for quick experiments.
 
+`--evaluate-test` scores the raw test records through the saved model in
+batches of 250,000 rows. Its `test_predict_seconds` includes input validation
+and feature engineering, so it is not comparable with the validation value
+(which the promotion gate uses).
+
 Each run saves reports and confusion matrices and logs metrics and model
 artifacts to MLflow. The registered model accepts raw canonical fields and
 returns the three delay classes.
 `MLFLOW_TRACKING_URI` selects the tracking server (default `./mlruns`);
 `MLFLOW_EXPERIMENT_NAME` overrides the experiment. CI also tags runs with the
 model type and commit.
+
+If `COMMIT_SHA` is set, `MLFLOW_MODEL_NAME` must be set too; the trainers
+check this at startup and exit before training, instead of failing at the
+registration step.
+
+Registered model versions always carry the tags `validation_macro_f1` and
+`validation_recall_severe_delay`, which the promotion gate requires.
 
 ### Feature analysis, cross-validation, and ablation
 
@@ -233,6 +249,7 @@ python feature_analysis/baseline_logistic.py
 python feature_analysis/feature_ablation.py
 python feature_analysis/evaluate_candidates.py
 python feature_analysis/cv.py --feature-set final --params-file config\lightgbm_best_params.json
+python feature_analysis/cv.py --model xgboost --feature-set final --params-file config\xgboost_best_params.json --output-dir docs\feature_analysis\cv_xgboost_tuned
 python feature_analysis/ablation.py --reference baseline --sets calendar calendar_route
 ```
 
@@ -406,7 +423,7 @@ docker run --rm -p 5000:8080 `
 
 Set the MLflow authentication variables as needed by the tracking server. Use
 the same `/health` and `/classify` requests above to test the container. The
-container runs gunicorn with one worker and four threads, and a health check
+container runs gunicorn with one worker and two threads, and a health check
 that allows 120 seconds for the model to load.
 
 ### API request limits, metrics, and prediction logs
@@ -419,9 +436,11 @@ client needs larger batches; requests over either limit return HTTP 413.
 load failures, and skipped prediction logs. It has no authentication; expose
 it only to a trusted monitoring network.
 
-To persist API predictions, mount a durable directory and set
-`PREDICTION_LOG_PATH`, for example through the deployment workflow's
-`SERVING_EXTRA_ARGS` variable:
+To persist API batches for delayed-label monitoring, set
+`PREDICTION_LEDGER_DB_PATH` to a SQLite file in a durable directory. Requests
+with a `request_id` and `mode` are saved to the ledger. Production deployment
+already mounts this directory. The optional per-flight JSONL log is configured
+separately with `PREDICTION_LOG_PATH`, for example through `SERVING_EXTRA_ARGS`:
 
 ```text
 -v /var/lib/flight/logs:/app/logs -e PREDICTION_LOG_PATH=/app/logs/predictions.jsonl
@@ -445,7 +464,7 @@ the saved settings.
 
 ## CI/CD and model promotion
 
-The four GitHub Actions workflows run in order:
+The four CI/CD workflows run in order:
 
 1. **Continuous Integration** runs tests and builds the training and serving
    images. Pull requests build images without publishing them; pushes to
@@ -489,49 +508,126 @@ is recorded as tags on its model version.
 
 ## Monitoring future rounds
 
-For delayed outcomes, `/classify` stores predictions by `request_id` and
-`mode`; `/labels` saves the matching labels and outcomes. Production deployment
-keeps this SQLite database on the VM so it survives container restarts. For
-manual deployment, set `PREDICTION_LEDGER_DB_PATH` to a file in persistent
-storage.
+When a request supplies `request_id` and `mode`, `/classify` saves the eight
+normalized flight inputs, predictions, and model identifier. `/labels`
+attaches outcomes to the original batch in flight order. The ledger monitor pairs records by request
+and position, reads windows by UTC prediction time, and reports each model
+separately. Earlier ledger rows that only contain input counts and hashes are
+reported as unavailable for feature and subgroup monitoring.
 
-For file-based monitoring, capture predictions before labels arrive. Keep
-each flight's stable `record_id` so predictions and labels can be joined:
+### Run on the deployment VM
+
+Place the training parquet from the deployed model's DVC dataset under
+`$PROD_DATA_DIR/monitoring-reference/train.parquet` on the production VM. The
+deployment mounts `PROD_DATA_DIR` at `/app/data` in `serving-prod`. The default
+host directory is `/var/lib/flight-serving`. Set the GitHub repository variable
+`MONITORING_BASELINE_PATH` to override the path inside the container. A
+deterministic training sample that covers all training months can reduce
+memory use on the VM. Update this reference when the training data changes.
+If a window spans a change in training data, run the periods separately with
+the reference for each model.
+
+The **5 - Drift Monitoring** workflow runs daily at 06:30 UTC on the
+production runner. It checks the previous seven complete UTC days in `live`
+mode and uses the preceding seven days as the labeled performance reference
+for each model. For a particular evaluation round, dispatch the workflow with
+its UTC `start` and exclusive `end`. Provide both `reference_start` and
+`reference_end` to compare performance with an earlier labeled window.
+Dispatch that same prediction window again when labels arrive after the
+scheduled lookback. The workflow saves JSON and Markdown reports under
+`/app/data/monitoring` and uploads a run artifact.
+An alert marks the run failed after the artifact is uploaded.
+
+### Interpret alerts
+
+- **Input drift** is available immediately. The monitor uses PSI for numeric
+  inputs and total variation and unseen rates for categorical inputs. It
+  reports numeric missingness separately. It compares matching calendar
+  months when the reference covers them and records the fallback otherwise.
+  Month mix is shown for context. Review the feature and the window before
+  changing the model.
+- **Performance degradation** is evaluated when labels arrive. Review overall
+  macro-F1 and severe-delay recall, then examine airline and origin groups.
+  Relative alerts compare eligible current and reference windows, with a
+  default drop threshold of 10 percentage points. Defaults require 80%
+  label coverage, 200 labeled flights, and 20 actual severe delays for
+  severe-recall alerts. Review coverage and severe-delay support before
+  acting on an alert. The optional `--min-severe-recall` adds an absolute
+  recall floor. Calibrate thresholds on healthy historical windows.
+
+### Replay delayed labels locally
+
+Run a local serving instance with a configured model and
+`PREDICTION_LEDGER_DB_PATH` set to a writable SQLite path. Point `$ledger` at
+the same file. The replay samples the prepared historical test split using a
+fixed seed and posts only the flight inputs during classification. Use a new
+round ID and output directory for each separate replay.
 
 ```powershell
-python src\score_endpoint.py `
-  --endpoint http://<serving-host>:9000 `
-  --input data\monitoring\round-1-input.parquet `
-  --output data\monitoring\round-1-predictions.parquet
+$endpoint = 'http://127.0.0.1:5000'
+$ledger = 'prediction_ledger.sqlite3'
+$baseline = 'data/processed_v2/train.parquet'
+$replay = 'outputs/monitoring/replay-october-2023'
+
+python src\replay_monitoring.py --endpoint $endpoint --output-dir $replay `
+  classify --round-id october-2023 --month 2023-10 --limit 5000
+
+python src\monitor_ledger.py --ledger $ledger --baseline $baseline `
+  --mode sandbox --request-prefix replay-october-2023- --output-dir "$replay/before-labels"
+
+python src\replay_monitoring.py --endpoint $endpoint --output-dir $replay labels
+
+python src\monitor_ledger.py --ledger $ledger --baseline $baseline `
+  --mode sandbox --request-prefix replay-october-2023- --output-dir "$replay/after-labels"
 ```
 
-The labels file must contain `record_id` and either `delay_class` or raw
-`ArrDelay`.
+The same classify command can resume an interrupted replay. The labels phase
+uses the saved request IDs and flight order. In the first report, confirm that
+input drift is available and performance is pending. In the second, check
+label coverage and inspect the airline and origin tables. The replay also
+writes `predictions.parquet` and `labels.parquet` for file-based analysis.
 
-Before labels are available, report feature drift only:
+### Demonstrate a localized performance alert
+
+Use separate prediction copies for a controlled simulation. This example sets
+the reference predictions to the historical truth, then changes half of one
+airline's severe-delay predictions in the current copy. It chooses the airline
+with the smallest severe-delay count that meets the report thresholds. The
+resulting metrics describe the simulation.
 
 ```powershell
-python src\monitor.py `
-  --baseline data\processed_v2\train.parquet `
-  --predictions data\monitoring\round-1-predictions.parquet `
-  --output-dir outputs\monitoring\round-1
+@'
+from pathlib import Path
+import sys
+
+import pandas as pd
+
+root = Path(sys.argv[1])
+reference = pd.read_parquet(root / 'predictions.parquet')
+labels = pd.read_parquet(root / 'labels.parquet').set_index('record_id')['delay_class']
+reference['prediction'] = reference['record_id'].map(labels)
+severe = reference['prediction'].eq('severe_delay')
+support = reference.assign(severe=severe).groupby('Reporting_Airline').severe.agg(['size', 'sum'])
+eligible = support.loc[support['size'].ge(200) & support['sum'].ge(20), 'sum']
+if eligible.empty:
+    raise SystemExit('Replay a larger sample to get 200 flights and 20 severe cases for one airline.')
+airline = eligible.idxmin()
+degraded = reference.copy()
+affected = degraded.index[severe & degraded['Reporting_Airline'].eq(airline)][::2]
+degraded.loc[affected, 'prediction'] = 'on_time'
+reference.to_parquet(root / 'simulation-reference.parquet', index=False)
+degraded.to_parquet(root / 'simulation-degraded.parquet', index=False)
+print(f'Simulated loss of severe-delay recall for {airline}.')
+'@ | python - $replay
+
+python src\monitor.py --baseline $baseline `
+  --predictions "$replay/simulation-degraded.parquet" --labels "$replay/labels.parquet" `
+  --reference-predictions "$replay/simulation-reference.parquet" --reference-labels "$replay/labels.parquet" `
+  --output-dir "$replay/simulation" --fail-on-alert
 ```
 
-After labels are released, add the labels file to compute overall performance
-and performance by airline and origin airport:
-
-```powershell
-python src\monitor.py `
-  --baseline data\processed_v2\train.parquet `
-  --predictions data\monitoring\round-1-predictions.parquet `
-  --labels data\monitoring\round-1-labels.parquet `
-  --output-dir outputs\monitoring\round-1 `
-  --min-group-size 200 `
-  --min-severe-recall 0.35 `
-  --fail-on-alert
-```
-
-Each run writes JSON and Markdown reports with feature drift and, when labels
-are supplied, overall and subgroup performance. The recall floor is an
-example; choose thresholds for the team's needs. `--fail-on-alert` returns a
-non-zero exit code when configured alerts trigger.
+Compare the overall macro-F1 change with the selected airline's recall change
+in the report. The script exits with status 1 after writing the report when
+an alert fires. For other file-based monitoring, `score_endpoint.py` captures
+predictions from inputs with stable `record_id` values. Supply a separate
+label file with `record_id` and either `delay_class` or `ArrDelay`.

@@ -295,3 +295,4 @@ def test_check_only_still_rejects_a_worse_candidate(client):
 
     with pytest.raises(promote_model.GateRejected):
         promote_model.promote(client, NAME, "staging", "production", check_only=True)
+

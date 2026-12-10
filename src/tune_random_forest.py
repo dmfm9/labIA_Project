@@ -15,7 +15,8 @@ from sklearn.metrics import f1_score
 
 from data.models import to_codes
 from train_random_forest import base_params
-from utils import DEFAULT_EXPERIMENT, DEFAULT_FEATURE_SET, experiment_name, log_feature_set, prepare_training_data
+from registry import (DEFAULT_EXPERIMENT, experiment_name, log_feature_set)
+from utils import DEFAULT_FEATURE_SET, prepare_training_data
 
 
 def search_space(trial: optuna.Trial) -> dict:

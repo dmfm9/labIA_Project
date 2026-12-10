@@ -10,6 +10,7 @@ import pytest
 
 from data.feature_engineer import MIN_ROUTE_FLIGHTS, FeatureEngineer
 from data.features import build_features, BLOCK_COLUMNS
+from data.schema import prepare_inference_features
 
 CONFIG = Path(__file__).resolve().parents[1] / "config" / "feature_set.json"
 
@@ -143,3 +144,10 @@ def test_unseen_route_falls_back_to_global_median(engineer):
 def test_engineer_without_imputer_still_serves_complete_records(engineer):
     del engineer.imputer_                      
     assert len(engineer.features([flight()])) == 1
+
+def test_engineer_validated_path_matches_public_path(engineer):
+    raw = [flight(CRSElapsedTime=385), flight(CRSElapsedTime=None, Distance=None), flight(Origin="QQQ")]
+    pd.testing.assert_frame_equal(
+        engineer.features_from_validated(prepare_inference_features(raw, lenient=True)),
+        engineer.features(raw),
+    )

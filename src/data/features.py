@@ -21,7 +21,7 @@ from data.schema import prepare_inference_features
 
 HOLIDAY_CAP = 14  # beyond two weeks a holiday is "far"; keeps the feature bounded
 
-BlockFn = Callable[[pd.DataFrame, pd.DataFrame], dict[str, np.ndarray]]
+BlockFn = Callable[[pd.DataFrame, pd.DataFrame, pd.Series], dict[str, np.ndarray]]
 
 
 class TravelHolidayCalendar(USFederalHolidayCalendar):
@@ -37,15 +37,14 @@ def _holiday_days(first_year: int, last_year: int) -> np.ndarray:
     days = TravelHolidayCalendar().holidays(start=f"{first_year}-01-01", end=f"{last_year}-12-31")
     return days.to_numpy().astype("datetime64[D]")
 
+BlockFn = Callable[[pd.DataFrame, pd.DataFrame, pd.Series], dict[str, np.ndarray]]
 
-def day_of_month_block(frame: pd.DataFrame, base: pd.DataFrame) -> dict[str, np.ndarray]:
-    dates = pd.to_datetime(frame["FlightDate"], format="%Y-%m-%d")
+def day_of_month_block(frame: pd.DataFrame, base: pd.DataFrame, dates: pd.Series) -> dict[str, np.ndarray]:
     return {"day_of_month": dates.dt.day.to_numpy().astype("int8")}
 
 
-def holidays_block(frame: pd.DataFrame, base: pd.DataFrame) -> dict[str, np.ndarray]:
+def holidays_block(frame: pd.DataFrame, base: pd.DataFrame, dates: pd.Series) -> dict[str, np.ndarray]:
     """Distance in days to the next / since the previous holiday (0 = holiday)."""
-    dates = pd.to_datetime(frame["FlightDate"], format="%Y-%m-%d")
     years = dates.dt.year
     holidays = _holiday_days(int(years.min()) - 1, int(years.max()) + 1)
     unique, inverse = np.unique(dates.to_numpy().astype("datetime64[D]"), return_inverse=True)
@@ -61,12 +60,12 @@ def holidays_block(frame: pd.DataFrame, base: pd.DataFrame) -> dict[str, np.ndar
     }
 
 
-def calendar_block(frame: pd.DataFrame, base: pd.DataFrame) -> dict[str, np.ndarray]:
+def calendar_block(frame: pd.DataFrame, base: pd.DataFrame, dates: pd.Series) -> dict[str, np.ndarray]:
     """Combine day_of_month and holiday distances."""
-    return {**day_of_month_block(frame, base), **holidays_block(frame, base)}
+    return {**day_of_month_block(frame, base, dates), **holidays_block(frame, base, dates)}
 
 
-def geometry_block(frame: pd.DataFrame, base: pd.DataFrame) -> dict[str, np.ndarray]:
+def geometry_block(frame: pd.DataFrame, base: pd.DataFrame, dates: pd.Series) -> dict[str, np.ndarray]:
     """Time-zone shift and scheduled speed implied by schedule and distance."""
     raw = base["arrival_minutes"] - base["departure_minutes"] - base["CRSElapsedTime"]
     wrapped = (raw + 720) % 1440 - 720  # into [-720, 720)
@@ -91,7 +90,7 @@ BLOCK_COLUMNS: dict[str, tuple[str, ...]] = {
 }
 
 
-def add_blocks(base: pd.DataFrame, frame: pd.DataFrame, blocks: Sequence[str]) -> pd.DataFrame:
+def add_blocks(base: pd.DataFrame, frame: pd.DataFrame, blocks: Sequence[str], dates: pd.Series) -> pd.DataFrame:
     """Append the requested stateless blocks to the base features, in the order given."""
     names = list(dict.fromkeys(blocks))
     unknown = [name for name in names if name not in BLOCKS]
@@ -99,7 +98,7 @@ def add_blocks(base: pd.DataFrame, frame: pd.DataFrame, blocks: Sequence[str]) -
         raise ValueError(f"Unknown feature blocks: {', '.join(unknown)}. Available: {', '.join(BLOCKS)}.")
     result = base.copy()
     for name in names:
-        for column, values in BLOCKS[name](frame, base).items():
+        for column, values in BLOCKS[name](frame, base, dates).items():
             result[column] = values
     return result
 
@@ -108,23 +107,23 @@ def add_blocks(base: pd.DataFrame, frame: pd.DataFrame, blocks: Sequence[str]) -
 # 2. Main feature builder (base 13 features + optional blocks)
 
 
-def build_features(instances: list[dict] | pd.DataFrame, blocks: Sequence[str] = ()) -> pd.DataFrame:
-    """Build calendar, time, and optional stateless features from scheduled flight details.
+def build_features(instances, blocks: Sequence[str] = ()) -> pd.DataFrame:
+    """Validates input data and builds the requested features."""
+    return build_features_from_validated(prepare_inference_features(instances), blocks)
 
-    This function does not fit anything. Fit encoders and route statistics separately
-    using training records only. `blocks` appends optional stateless feature blocks;
-    the default keeps the original 13 columns.
-    """
-    frame = prepare_inference_features(instances)
-    result = frame[["Reporting_Airline", "Origin", "Dest", "CRSElapsedTime", "Distance"]].copy()
+
+def build_features_from_validated(frame: pd.DataFrame, blocks: Sequence[str] = ()) -> pd.DataFrame:
+    """Builds features from an already validated DataFrame."""
     dates = pd.to_datetime(frame["FlightDate"], format="%Y-%m-%d")
+    result = frame[["Reporting_Airline", "Origin", "Dest", "CRSElapsedTime", "Distance"]].copy()
     result["month"] = dates.dt.month.astype("int32")
-    result["day_of_week"] = dates.dt.dayofweek.astype("int32")  # Monday = 0
+    result["day_of_week"] = dates.dt.dayofweek.astype("int32")
+
     for source, prefix in (("CRSDepTime", "departure"), ("CRSArrTime", "arrival")):
-        # BTS uses HHMM; 2400 and 0000 both mean midnight.
         minutes = ((frame[source] // 100) * 60 + frame[source] % 100) % 1440
         result[f"{prefix}_minutes"] = minutes.astype("int32")
         angle = 2 * np.pi * minutes / 1440
         result[f"{prefix}_sin"] = np.sin(angle)
         result[f"{prefix}_cos"] = np.cos(angle)
-    return add_blocks(result, frame, blocks)
+
+    return add_blocks(result, frame, blocks, dates)

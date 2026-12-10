@@ -10,6 +10,7 @@ from conftest import synthetic_split
 from data.features import build_features
 from data.models import LightGBMDelayModel, RandomForestDelayModel, XGBDelayModel, to_codes
 from data.schema import CLASS_NAMES, FEATURE_COLUMNS
+from data.schema import prepare_inference_features
 from utils import load_raw, prepare_training_data
 
 
@@ -85,3 +86,12 @@ def test_the_engineer_travels_inside_the_model(prepared):
     assert served.engineer is prepared.engineer
     assert served.engineer.stateful == ("route",)
     assert "route_elapsed_diff" in served.engineer.features(synthetic_split(2, "2026-12-01", 3)).columns
+    
+@pytest.mark.parametrize("build", BUILDERS, ids=lambda f: f.__name__.removeprefix("build_"))
+def test_prepared_entry_point_matches_public_predict(build, prepared, processed_dir):
+    served, _ = build(prepared)
+    raw = raw_validation(processed_dir)
+    np.testing.assert_array_equal(
+        served.predict_prepared(prepare_inference_features(raw, lenient=True)),
+        served.predict(None, raw),
+    ) 
